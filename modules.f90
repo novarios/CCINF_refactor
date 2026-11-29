@@ -87,6 +87,7 @@ MODULE constants
   COMPLEX(dpc), ALLOCATABLE, PUBLIC :: eom_hess(:,:), eom_ritz(:), eom_ritz_s(:)
   REAL(dp), ALLOCATABLE, PUBLIC :: eom_ritz_res(:), eom_grid(:), eom_lit(:)
   INTEGER, PUBLIC :: nx_paeom, ny_paeom, nz_paeom, tz_paeom
+  REAL(dp), PUBLIC :: eom_nbar(3)
   INTEGER, PUBLIC :: nx_preom, ny_preom, nz_preom, tz_preom
   INTEGER(i8), PUBLIC :: eom_ndim2, eom_ndim3, eom_ndim
   ! print stuff
@@ -108,7 +109,9 @@ MODULE constants
   INTEGER, PUBLIC :: eom_qp=0                  ;namelist /args/ eom_qp
   INTEGER, PUBLIC :: eom_sf=0                  ;namelist /args/ eom_sf
   REAL(dp), PUBLIC :: eom_gamma=2.d0           ;namelist /args/ eom_gamma
+  REAL(dp), PUBLIC :: eom_koff=0.d0            ;namelist /args/ eom_koff
   INTEGER, PUBLIC :: pre_gs=0                  ;namelist /args/ pre_gs
+  REAL(dp), PUBLIC :: twist(3)=0.d0            ;namelist /args/ twist
   INTEGER, PUBLIC :: test=0                    ;namelist /args/ test
   INTEGER, PUBLIC :: debug_contracts_flag=1    ;namelist /args/ debug_contracts_flag
   CHARACTER(LEN=80), PUBLIC :: cc_file='ccinf' ;namelist /args/ cc_file

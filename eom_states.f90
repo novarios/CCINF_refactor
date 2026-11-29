@@ -9,31 +9,38 @@ SUBROUTINE get_eom_ind
   USE mpi_check
 
   IMPLICIT NONE
-  INTEGER :: i, ind, ind0, add0
-  INTEGER :: count, count0
-  INTEGER :: nx,ny,nz, tz0
-  INTEGER, DIMENSION (45) :: Nmaxlist0
-  Nmaxlist0 = (/ 0,1,2,3,4,5,6,6,7,8,9,10,11,12,13,13,14,&
-                15,16,17,18,19,20,20,21,22,23,24,24,25,26,&
-                26,27,28,29,30,30,32,33,34,35,36,37,38,39 /)
+  INTEGER :: i, lev, add0, tz0, isel, inext, nh
+  REAL(dp) :: elev, enext, etol, kf0, ktarg, kk, kprev, ktol, dbest
+  LOGICAL :: spread
 
   IF ( add_n > 0 ) then
      tz0 = 1
-     count0 = below_ef_n
      add0 = add_n
   else IF ( add_p > 0 ) then
      tz0 = -1
-     count0 = below_ef_p
      add0 = add_p
   else IF ( add_n < 0 ) then
      tz0 = 1
-     count0 = tot_orbs_n-below_ef_n
      add0 = add_n
   else
      tz0 = -1
-     count0 = tot_orbs_p-below_ef_p
      add0 = add_p
   end IF
+  etol = 1.d-8 * MAXVAL(ABS(all_orbit%e(1:tot_orbs)))
+  kf0 = kf_n
+  IF ( tz0 == -1 ) kf0 = kf_p
+  ! k measured from the Fermi-sea mean momentum: krel = 2pi/L |n - nbar|
+  eom_nbar = 0.d0
+  nh = 0
+  DO i = 1, below_ef
+     IF ( all_orbit%tz(i) /= tz0 ) cycle
+     nh = nh + 1
+     eom_nbar = eom_nbar + (/ all_orbit%nx(i), all_orbit%ny(i), all_orbit%nz(i) /)
+  end DO
+  IF ( nh > 0 ) eom_nbar = eom_nbar / nh
+  ktol = 1.d-8 * kf0
+  ! twisted grids: level lev is the distinct krel nearest k/kF = 1 +- (lev-1-eom_koff)/6 (lev 1: kF), stepping outward
+  spread = ANY(twist /= 0.d0)
 
   ! default
   nx_paeom = 0
@@ -41,53 +48,93 @@ SUBROUTINE get_eom_ind
   nz_paeom = 0
   tz_paeom = 0
 
-  ! neutron/proton attachement
+  ! neutron/proton attachement: add0-th particle level above the Fermi surface
   IF ( add0 > 0 ) then
-     count = 0
-     ind0 = 0
-     DO i = 1, all_orbit%total_orbits
-        nx = all_orbit%nx(i)
-        ny = all_orbit%ny(i)
-        nz = all_orbit%nz(i)
-        ind = nx**2 + ny**2 + nz**2
-        IF ( all_orbit%tz(i) == tz0 ) then
-           count = count + 1
-           IF ( count <= count0 ) then
-              ind0 = nx**2 + ny**2 + nz**2
-           else IF ( Nmaxlist0(ind+1) - Nmaxlist0(ind0+1) >= add0 ) then
-              nx_paeom = nx
-              ny_paeom = ny
-              nz_paeom = nz
-              tz_paeom = tz0
-              return
+     isel = 0
+     elev = -huge(1.d0)
+     kprev = -huge(1.d0)
+     DO lev = 1, add0
+        ktarg = kf0 * (1.d0 + MAX(lev-1-eom_koff, 0.d0)/6.d0)
+        dbest = huge(1.d0)
+        enext = huge(1.d0)
+        inext = 0
+        DO i = below_ef+1, tot_orbs
+           IF ( all_orbit%tz(i) /= tz0 ) cycle
+           IF ( spread ) then
+              kk = krel(i)
+              IF ( kk <= kprev + ktol ) cycle
+              IF ( ABS(kk - ktarg) < dbest - ktol ) then
+                 dbest = ABS(kk - ktarg)
+                 inext = i
+              end IF
+           else
+              IF ( all_orbit%e(i) <= elev + etol ) cycle
+              IF ( all_orbit%e(i) < enext - etol ) then
+                 enext = all_orbit%e(i)
+                 inext = i
+              end IF
            end IF
-        end IF
+        end DO
+        isel = inext
+        IF ( isel == 0 ) exit
+        elev = all_orbit%e(isel)
+        kprev = krel(isel)
      end DO
+     IF ( isel > 0 ) then
+        nx_paeom = all_orbit%nx(isel)
+        ny_paeom = all_orbit%ny(isel)
+        nz_paeom = all_orbit%nz(isel)
+        tz_paeom = tz0
+     end IF
   end IF
 
-  ! neutron/proton removal
+  ! neutron/proton removal: |add0|-th hole level below the Fermi surface
   IF ( add0 < 0 ) then
-     count = 0
-     ind0 = 0
-     DO i = all_orbit%total_orbits, 1, -1
-        nx = all_orbit%nx(i)
-        ny = all_orbit%ny(i)
-        nz = all_orbit%nz(i)
-        ind = nx**2 + ny**2 + nz**2
-        IF ( all_orbit%tz(i) == tz0 ) then
-           count = count + 1
-           IF ( count <= count0 ) then
-              ind0 = nx**2 + ny**2 + nz**2
-           else IF ( Nmaxlist0(ind+1) - Nmaxlist0(ind0+1) <= add0 ) then
-              nx_preom = nx
-              ny_preom = ny
-              nz_preom = nz
-              tz_preom = tz0
-              return
+     isel = 0
+     elev = huge(1.d0)
+     kprev = huge(1.d0)
+     DO lev = 1, -add0
+        ktarg = kf0 * (1.d0 - MAX(lev-1-eom_koff, 0.d0)/6.d0)
+        dbest = huge(1.d0)
+        enext = -huge(1.d0)
+        inext = 0
+        DO i = below_ef, 1, -1
+           IF ( all_orbit%tz(i) /= tz0 ) cycle
+           IF ( spread ) then
+              kk = krel(i)
+              IF ( kk >= kprev - ktol ) cycle
+              IF ( ABS(kk - ktarg) < dbest - ktol ) then
+                 dbest = ABS(kk - ktarg)
+                 inext = i
+              end IF
+           else
+              IF ( all_orbit%e(i) >= elev - etol ) cycle
+              IF ( all_orbit%e(i) > enext + etol ) then
+                 enext = all_orbit%e(i)
+                 inext = i
+              end IF
            end IF
-        end IF
+        end DO
+        isel = inext
+        IF ( isel == 0 ) exit
+        elev = all_orbit%e(isel)
+        kprev = krel(isel)
      end DO
+     IF ( isel > 0 ) then
+        nx_preom = all_orbit%nx(isel)
+        ny_preom = all_orbit%ny(isel)
+        nz_preom = all_orbit%nz(isel)
+        tz_preom = tz0
+     end IF
   end IF
+
+CONTAINS
+
+  REAL(dp) FUNCTION krel(j)
+    INTEGER, INTENT(IN) :: j
+    krel = 2.d0*pi/lx * SQRT( (all_orbit%nx(j) - eom_nbar(1))**2 + (all_orbit%ny(j) - eom_nbar(2))**2 + &
+         (all_orbit%nz(j) - eom_nbar(3))**2 )
+  END FUNCTION krel
 
 end SUBROUTINE get_eom_ind
 
@@ -857,7 +904,7 @@ end SUBROUTINE select_eom_root
 ! <cc_file>_eom<2|3>[_c<eom3_cut>]_<sum|lit>[_g<eom_gamma>]_<n|p><add>.h5, created on the first
 ! call of the run. Datasets per target, tag = PA<n>/PR<n>:
 !  tag_info   (int)  m, nx, ny, nz, tz, eom_sf, eom_ngrid
-!  tag_params        eom_gamma, sign (+1 PA, -1 PR: omega = sign*E)
+!  tag_params        eom_gamma, sign (+1 PA, -1 PR: omega = sign*E), twist(1:3), eom_nbar(1:3)
 !  tag_H_real/imag   Hessenberg matrix h(1:m+1,1:m) in E (Hbar eigenvalue) units
 !  tag_ritz          m x 5: Re E, Im E, Re s, Im s, residual
 !  tag_lit           ngrid x 2: E, A(E)   (eom_sf = 2)
@@ -940,7 +987,8 @@ SUBROUTINE finish_eom_sf(pa)
      info(6) = eom_sf
      info(7) = eom_ngrid
      error = write_integer_vector(file_id, info, trim(tag)//'_info')
-     error = write_double_vector(file_id, (/ eom_gamma, sgn /), trim(tag)//'_params')
+     error = write_double_vector(file_id, (/ eom_gamma, sgn, twist(1), twist(2), twist(3), eom_nbar(1), eom_nbar(2), &
+          eom_nbar(3) /), trim(tag)//'_params')
      error = write_double_matrix(file_id, real(eom_hess, dp), trim(tag)//'_H_real')
      error = write_double_matrix(file_id, aimag(eom_hess), trim(tag)//'_H_imag')
 

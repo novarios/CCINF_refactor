@@ -101,10 +101,10 @@ SUBROUTINE setup_sp_data
   USE mpi_check
   
   IMPLICIT NONE
-  INTEGER :: i, kk, shell, maxn, N2
+  INTEGER :: i, kk, shell, maxn
   INTEGER :: sum_sz,sum_tz, sz,tzp
   INTEGER :: nx,ny,nz,ix,iy,iz
-  INTEGER :: count_n, count_p, ih, ip
+  INTEGER :: ih, ip
   REAL(dp) :: k2
   INTEGER, ALLOCATABLE :: check_orbital(:), order(:)
   TYPE (single_particle_descript) :: tmp_orbit
@@ -129,9 +129,9 @@ SUBROUTINE setup_sp_data
                              DO tzp = tzmin, tzmax, 2
                                 
                                 kk = kk + 1
-                                all_orbit%kx(kk) = (2.d0*ix*nx*pi)/lx
-                                all_orbit%ky(kk) = (2.d0*iy*ny*pi)/ly
-                                all_orbit%kz(kk) = (2.d0*iz*nz*pi)/lz
+                                all_orbit%kx(kk) = (2.d0*ix*nx + twist(1))*pi/lx
+                                all_orbit%ky(kk) = (2.d0*iy*ny + twist(2))*pi/ly
+                                all_orbit%kz(kk) = (2.d0*iz*nz + twist(3))*pi/lz
                                 
                                 all_orbit%nx(kk) = ix*nx
                                 all_orbit%ny(kk) = iy*ny
@@ -163,27 +163,8 @@ SUBROUTINE setup_sp_data
      check_orbital(i) = 1 
   end DO
   
-  count_n = 0 
-  count_p = 0
-  DO i = 1, all_orbit%total_orbits
-     N2 = all_orbit%nx(i)**2 + all_orbit%ny(i)**2 + all_orbit%nz(i)**2
-     ! neutron
-     IF ( all_orbit%tz(i) == 1 ) then
-        count_n = count_n + 1
-        IF ( count_n <= below_ef_n ) then
-           check_orbital(i) = 0
-           NF2(1) = max(NF2(1), N2)
-        end IF
-     end IF
-     ! proton
-     IF ( all_orbit%tz(i) == -1 ) then
-        count_p = count_p + 1
-        IF ( count_p <= below_ef_p ) then
-           check_orbital(i) = 0
-           NF2(-1) = max(NF2(-1), N2)
-        end IF
-     end IF
-  end DO
+  CALL select_holes( 1, below_ef_n, check_orbital)
+  CALL select_holes(-1, below_ef_p, check_orbital)
 
   DO i = 1, all_orbit%total_orbits
      IF ( check_orbital(i) == 0 ) all_orbit%orbit_status(i) = 'hole'
@@ -277,6 +258,59 @@ SUBROUTINE setup_sp_data
   basis_built = .TRUE.
 
 END SUBROUTINE setup_sp_data
+
+
+! !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+
+! holes: the nfill lowest-e orbits of isospin tz0; abort if there is no Fermi gap
+SUBROUTINE select_holes(tz0, nfill, check)
+  USE parallel
+  USE single_particle_orbits
+  USE constants
+
+  IMPLICIT NONE
+  INTEGER, INTENT(IN) :: tz0, nfill
+  INTEGER, INTENT(INOUT) :: check(tot_orbs)
+  REAL(dp), PARAMETER :: tol = 1.d-8
+  INTEGER :: i, j, n
+  REAL(dp) :: x, ehole, epart, etol
+  REAL(dp), ALLOCATABLE :: es(:)
+
+  IF ( nfill == 0 ) RETURN
+  n = COUNT( all_orbit%tz(1:tot_orbs) == tz0 )
+  ALLOCATE( es(n) )
+  es = PACK( all_orbit%e(1:tot_orbs), all_orbit%tz(1:tot_orbs) == tz0 )
+  DO i = 2, n
+     x = es(i)
+     j = i - 1
+     DO WHILE ( j >= 1 )
+        IF ( es(j) <= x ) EXIT
+        es(j+1) = es(j)
+        j = j - 1
+     end DO
+     es(j+1) = x
+  end DO
+  ehole = es(nfill)
+  epart = es(MIN(nfill+1, n))
+  DEALLOCATE( es )
+
+  etol = tol * MAX(1.d0, ABS(ehole))
+  IF ( nfill < n .and. epart - ehole <= etol ) then
+     IF ( iam == 0 ) write(6,'(A,I3,A,3F8.4)') ' FATAL: no Fermi gap for tz =', tz0, &
+          ' (open shell) at twist =', twist
+     CALL MPI_ABORT(MPI_COMM_WORLD, 1, ierror)
+  end IF
+  IF ( iam == 0 ) write(6,'(A,I3,A,F12.6,A)') ' Fermi gap (tz =', tz0, '):', epart - ehole, ' MeV'
+
+  DO i = 1, tot_orbs
+     IF ( all_orbit%tz(i) /= tz0 ) cycle
+     IF ( all_orbit%e(i) > ehole + etol ) cycle
+     check(i) = 0
+     NF2(tz0) = MAX(NF2(tz0), all_orbit%nx(i)**2 + all_orbit%ny(i)**2 + all_orbit%nz(i)**2)
+  end DO
+
+END SUBROUTINE select_holes
 
 
 ! !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!

@@ -78,7 +78,16 @@ PROGRAM ccdt
         write(tmp3,'(I2.2)') t3_cut
         tmp2 = trim(tmp2) // '_' // trim(tmp3)
      end IF
+     IF ( ANY(twist /= 0.d0) ) then
+        write(tmp3,'(A3,I4.4,2(A1,I4.4))') '_tw', NINT(1000*twist(1)), '_', NINT(1000*twist(2)), &
+             '_', NINT(1000*twist(3))
+        tmp2 = trim(tmp2) // trim(tmp3)
+     end IF
      cc_file = trim(cc_file0) // '_' // trim(tmp2) // '.h5'
+  end IF
+  IF ( ANY(twist < 0.d0) .or. ANY(twist > 1.d0) ) then
+     IF ( iam == 0 ) write(6,*) 'ERROR: twist (theta/pi per direction) must be in [0,1]'
+     stop
   end IF
   
   IF ( iam == 0 ) then
@@ -91,6 +100,7 @@ PROGRAM ccdt
      write(6,'(A11,10x,I4)') '# Protons:', below_ef_p
      write(6,'(A14,7x,I4)') 'Total Shells:', Nmax
      write(6,'(A9,13x,F5.3,4x,A5)') 'Density:', rho, 'fm^-3'
+     IF ( ANY(twist /= 0.d0) ) write(6,'(A12,9x,3F7.4,A5)') 'Twist/pi:', twist
      write(6,'(A13,11x,A20)') 'Interaction:', interaction
      IF ( cc_approx == 0 ) write(6,'(A11,11x,A3)') 'CC-Approx:', 'CCD'
      IF ( cc_approx == 1 ) write(6,'(A11,11x,A6)') 'CC-Approx:', 'CCD(T)'

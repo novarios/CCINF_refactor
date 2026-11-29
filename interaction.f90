@@ -301,7 +301,7 @@ SUBROUTINE setup_2b_interaction
      ALLOCATE( v2b_phhp_cross(ch)%cval(bra_confs,ket_confs) )
      v2b_phhp_cross(ch)%cval = 0.d0
      CALL mem_register('v2', REAL(bra_confs*ket_confs * 16.d0, dp))
-     IF ( check_my_channel_v2b_hphp_cross(ch) == 0 ) cycle
+     IF ( check_my_channel_v2b_phhp_cross(ch) == 0 ) cycle
      bra_min = mapping_v2b_phhp_cross(iam+1,ch,2)
      bra_max = mapping_v2b_phhp_cross(iam+1,ch,3)
      ket_confs = number_2bcross(2,ch)
@@ -425,7 +425,7 @@ SUBROUTINE v2b_hphp_2b(fock_mtx0)
      IF ( check_my_channel_v2b_hphp(ch) == 0 ) cycle
      bra_min = mapping_v2b_hphp(iam+1,ch,2)
      bra_max = mapping_v2b_hphp(iam+1,ch,3)
-     bra_confs = number_2bcross(2,ch)
+     bra_confs = number_2b(2,ch)
      !$omp parallel default(shared) private(tid, bra,ket,ket0, size1, i,a,j,b, v2b)
      tid = omp_get_thread_num()
      fock_local(:,:,tid) = 0.d0
