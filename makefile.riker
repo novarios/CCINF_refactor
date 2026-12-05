@@ -25,7 +25,7 @@ COMP = mpifort \
 FC = ${COMP} -O3
 FCD = ${COMP} -Og -g -fcheck=all -ffpe-trap=invalid,zero,overflow -fbacktrace
 
-LIBS = -lopenblas -lgsl ${HDF5_LIBS} -lz ${LIB}
+LIBS = -lflame -lblis-mt -lgsl ${HDF5_LIBS} -lz ${LIB}
 INCLUDE = ${LOCAL_INCLUDE} ${HDF5_INCLUDE}
 
 XLF = ${FC} ${INCLUDE}
