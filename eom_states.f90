@@ -200,6 +200,7 @@ SUBROUTINE compute_eom_states
      IF ( eom_approx > 0 ) then
         IF ( ind < 0 ) CALL setup_preom3_amplitudes(ndim3)
         IF ( ind > 0 ) CALL setup_paeom3_amplitudes(ndim3)
+        IF ( ind > 0 ) CALL setup_paeom3_vertex
         ndim = ndim + ndim3
         eom_ndim3 = ndim3
      end IF
@@ -207,6 +208,8 @@ SUBROUTINE compute_eom_states
      ! Split up EOM vector
      IF ( ind < 0 ) CALL setup_proc_mappings_preomvec
      IF ( ind > 0 ) CALL setup_proc_mappings_paeomvec
+     IF ( ind > 0 .and. eom_approx > 0 ) CALL check_paeom3_layout
+     IF ( ind < 0 .and. eom_approx > 0 ) CALL check_preom3_layout
 
      ALLOCATE( eom_eigs(eom_iterations), eom_wts(eom_iterations), eom_res(eom_iterations), eom_str(eom_iterations) )
      IF ( ind < 0 ) then
@@ -214,7 +217,7 @@ SUBROUTINE compute_eom_states
         CALL mem_register('preom2', REAL(eom_states * 16.d0, dp))
         CALL mem_register('preom2', REAL(eom_iterations * 16.d0, dp))
         CALL mem_register('preom2', REAL(3 * eom_iterations**2 * 16.d0, dp))
-        CALL mem_register('preom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * 16.d0, dp))
+        CALL mem_register('preom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * merge(8.d0, 16.d0, eom_approx > 0), dp))
         IF ( iam == 0 ) write(6,*) '...Setting up PR-EOM amplitudes done!'
         CALL mem_report('PR-EOM total')
      else IF ( ind > 0 ) then
@@ -222,7 +225,7 @@ SUBROUTINE compute_eom_states
         CALL mem_register('paeom2', REAL(eom_states * 16.d0, dp))
         CALL mem_register('paeom2', REAL(eom_iterations * 16.d0, dp))
         CALL mem_register('paeom2', REAL(3 * eom_iterations**2 * 16.d0, dp))
-        CALL mem_register('paeom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * 16.d0, dp))
+        CALL mem_register('paeom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * merge(8.d0, 16.d0, eom_approx > 0), dp))
         IF ( iam == 0 ) write(6,*) '...Setting up PA-EOM amplitudes done!'
         CALL mem_report('PA-EOM total')
      end IF
@@ -334,19 +337,21 @@ SUBROUTINE compute_paeom_states
   eom_ndim2 = ndim2
   IF ( eom_approx > 0 ) then
      CALL setup_paeom3_amplitudes(ndim3)
+     CALL setup_paeom3_vertex
      ndim = ndim + ndim3
      eom_ndim3 = ndim3
   end IF
   eom_ndim = ndim
   ! Split up PA-EOM vector
   CALL setup_proc_mappings_paeomvec
+  IF ( eom_approx > 0 ) CALL check_paeom3_layout
 
   ALLOCATE( eom_eigs(eom_iterations), eom_wts(eom_iterations), eom_res(eom_iterations), eom_str(eom_iterations) )
   CALL mem_register('paeom2', REAL(2 * eom_states * 4.d0, dp))
   CALL mem_register('paeom2', REAL(eom_states * 16.d0, dp))
   CALL mem_register('paeom2', REAL(eom_iterations * 16.d0, dp))
   CALL mem_register('paeom2', REAL(3 * eom_iterations**2 * 16.d0, dp))
-  CALL mem_register('paeom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * 16.d0, dp))
+  CALL mem_register('paeom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * merge(8.d0, 16.d0, eom_approx > 0), dp))
   IF ( iam == 0 ) write(6,*) '...Setting up PA-EOM amplitudes done!'
   CALL mem_report('PA-EOM total')
 
@@ -428,13 +433,14 @@ SUBROUTINE compute_preom_states
   eom_ndim = ndim
   ! Split up PR-EOM vector
   CALL setup_proc_mappings_preomvec
+  IF ( eom_approx > 0 ) CALL check_preom3_layout
 
   ALLOCATE( eom_eigs(eom_iterations), eom_wts(eom_iterations), eom_res(eom_iterations), eom_str(eom_iterations) )
   CALL mem_register('preom2', REAL(2 * eom_states * 4.d0, dp))
   CALL mem_register('preom2', REAL(eom_states * 16.d0, dp))
   CALL mem_register('preom2', REAL(eom_iterations * 16.d0, dp))
   CALL mem_register('preom2', REAL(3 * eom_iterations**2 * 16.d0, dp))
-  CALL mem_register('preom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * 16.d0, dp))
+  CALL mem_register('preom3', REAL((eom%my_stop-eom%my_start+1)*(eom_iterations+2) * merge(8.d0, 16.d0, eom_approx > 0), dp))
   IF ( iam == 0 ) write(6,*) '...Setting up PR-EOM amplitudes done!'
   CALL mem_report('PR-EOM total')
 
@@ -510,6 +516,8 @@ SUBROUTINE compute_right_eom_states(pa)
   COMPLEX(dpc), ALLOCATABLE :: start_vector(:)
   COMPLEX(dpc), ALLOCATABLE :: h_new(:,:)
   COMPLEX(dpc), ALLOCATABLE :: lanc_r(:,:), lanc_r1(:,:)
+  COMPLEX(spc), ALLOCATABLE :: lanc_s(:,:) ! single-precision Krylov basis (eom_approx > 0)
+  LOGICAL :: sp_basis
   COMPLEX(dpc), ALLOCATABLE :: eigs_temp(:), h_temp(:,:), vec_temp(:,:)
   INTEGER, ALLOCATABLE :: vec_no(:)
   LOGICAL :: selfconsistency, exhausted
@@ -567,14 +575,20 @@ SUBROUTINE compute_right_eom_states(pa)
   CALL check_mpi(ierror, 'compute_right_eom_states', 'allreduce')
   start_vector(:) = start_vector(:)/sqrt(norm)
 
-  ALLOCATE( lanc_r(eom%my_start:eom%my_stop, 0:eom_iterations) )
+  sp_basis = ( eom_approx > 0 )
+  IF ( sp_basis ) then
+     ALLOCATE( lanc_s(eom%my_start:eom%my_stop, 0:eom_iterations) )
+     lanc_s = 0.0
+  else
+     ALLOCATE( lanc_r(eom%my_start:eom%my_stop, 0:eom_iterations) )
+     lanc_r = 0.d0
+  end IF
   ALLOCATE( lanc_r1(2, 0:eom_iterations) ) ! 1p (1h) entries of each Krylov vector, on every rank
   ALLOCATE( dots(0:eom_iterations) )
-  lanc_r = 0.d0
   lanc_r1 = 0.d0
   dots = 0.d0
-  nloc = int(eom%my_stop - eom%my_start + 1)
-  lanc_r(:,0) = start_vector(:)
+  nloc = max(0, int(eom%my_stop - eom%my_start + 1))
+  CALL store_basis(0)
   CALL gather_r1(0)
 
   sigma = 1000.d0
@@ -601,10 +615,10 @@ SUBROUTINE compute_right_eom_states(pa)
      ! and the residual estimate below assumes an orthonormal basis.
      h_new(1:p+1,p+1) = 0.d0
      DO pass = 1, 2
-        CALL zgemv('C', nloc, p+1, (1.d0,0.d0), lanc_r, max(1,nloc), start_vector, 1, (0.d0,0.d0), dots, 1)
+        CALL basis_dots(p)
         CALL mpi_allreduce(mpi_in_place, dots, p+1, mpi_complex16, mpi_sum, mpi_comm_world, ierror)
         CALL check_mpi(ierror, 'compute_right_eom_states', 'allreduce')
-        CALL zgemv('N', nloc, p+1, (-1.d0,0.d0), lanc_r, max(1,nloc), dots, 1, (1.d0,0.d0), start_vector, 1)
+        CALL basis_update(p)
         h_new(1:p+1,p+1) = h_new(1:p+1,p+1) + dots(0:p)
      end DO
 
@@ -619,7 +633,7 @@ SUBROUTINE compute_right_eom_states(pa)
         exhausted = .TRUE.
      else
         start_vector(:) = start_vector(:)/sqrt(norm)
-        lanc_r(:,p+1) = start_vector(:)
+        CALL store_basis(p+1)
         CALL gather_r1(p+1)
      end IF
 
@@ -792,21 +806,31 @@ SUBROUTINE compute_right_eom_states(pa)
 
   DEALLOCATE( vec_no )
   DEALLOCATE( h_new )
-  DEALLOCATE( start_vector, lanc_r, lanc_r1, dots )
+  DEALLOCATE( start_vector, lanc_r1, dots )
+  IF ( ALLOCATED(lanc_r) ) DEALLOCATE( lanc_r )
+  IF ( ALLOCATED(lanc_s) ) DEALLOCATE( lanc_s )
 
 CONTAINS
 
   ! Hbar applied to an EOM vector, in place
   SUBROUTINE apply_hbar(vec)
     COMPLEX(dpc), INTENT(inout) :: vec(eom%my_start:eom%my_stop)
+    REAL(dp), ALLOCATABLE :: rr(:,:)
+    ! dense test: random vector, so the R3 blocks are exercised
+    IF ( test == 4 .and. eom_approx > 0 ) then
+       ALLOCATE( rr(2,eom%my_start:eom%my_stop) )
+       CALL random_number(rr)
+       vec = dcmplx(rr(1,:)-0.5d0, rr(2,:)-0.5d0)
+       DEALLOCATE( rr )
+    end IF
     IF ( pa ) then
        CALL populate_paeom(eom%my_start, eom%my_stop, vec)
        CALL build_hbar3b_paeom
        CALL paeom_1p
        CALL paeom_2p1h
        IF ( eom_approx > 0 ) then
-          CALL paeom_1p_3p2h
-          CALL paeom_2p1h_3p2h
+          CALL paeom_3p2h_down
+          CALL paeom_3p2h_diag
           CALL paeom_3p2h
        end IF
        CALL populate_paeom_vec(eom%my_start, eom%my_stop, vec)
@@ -816,8 +840,8 @@ CONTAINS
        CALL preom_1h
        CALL preom_1p2h
        IF ( eom_approx > 0 ) then
-          CALL preom_1h_2p3h
-          CALL preom_1p2h_2p3h
+          CALL preom_2p3h_down
+          CALL preom_2p3h_diag
           CALL preom_2p3h
        end IF
        CALL populate_preom_vec(eom%my_start, eom%my_stop, vec)
@@ -825,12 +849,72 @@ CONTAINS
   END SUBROUTINE apply_hbar
 
 
-  ! Copy the 1p (1h) entries of Krylov vector pp to every rank
+  ! Store the work vector as Krylov vector k. In single precision the work vector becomes the
+  ! rounded copy, so Hbar acts on exactly the stored basis vector.
+  SUBROUTINE store_basis(k)
+    INTEGER, INTENT(in) :: k
+    IF ( sp_basis ) then
+       lanc_s(:,k) = cmplx(start_vector(:), kind=spc)
+       start_vector(:) = cmplx(lanc_s(:,k), kind=dpc)
+    else
+       lanc_r(:,k) = start_vector(:)
+    end IF
+  END SUBROUTINE store_basis
+
+
+  ! dots(0:n) = V(:,0:n)^H.v, local part (accumulated in double)
+  SUBROUTINE basis_dots(n)
+    INTEGER, INTENT(in) :: n
+    INTEGER :: q
+    INTEGER(i8) :: i
+    COMPLEX(dpc) :: s
+    dots(0:n) = 0.d0
+    IF ( nloc == 0 ) return
+    IF ( sp_basis ) then
+       !$omp parallel do default(shared) private(q,i,s) schedule(dynamic)
+       DO q = 0, n
+          s = 0.d0
+          DO i = eom%my_start, eom%my_stop
+             s = s + conjg(cmplx(lanc_s(i,q), kind=dpc)) * start_vector(i)
+          end DO
+          dots(q) = s
+       end DO
+       !$omp end parallel do
+    else
+       CALL zgemv('C', nloc, n+1, (1.d0,0.d0), lanc_r, nloc, start_vector, 1, (0.d0,0.d0), dots, 1)
+    end IF
+  END SUBROUTINE basis_dots
+
+
+  ! v = v - V(:,0:n).dots(0:n)
+  SUBROUTINE basis_update(n)
+    INTEGER, INTENT(in) :: n
+    INTEGER(i8), PARAMETER :: blk = 4096
+    INTEGER(i8) :: ib, i
+    INTEGER :: q
+    IF ( nloc == 0 ) return
+    IF ( sp_basis ) then
+       !$omp parallel do default(shared) private(ib,i,q) schedule(static)
+       DO ib = eom%my_start, eom%my_stop, blk
+          DO q = 0, n
+             DO i = ib, min(ib+blk-1, eom%my_stop)
+                start_vector(i) = start_vector(i) - cmplx(lanc_s(i,q), kind=dpc) * dots(q)
+             end DO
+          end DO
+       end DO
+       !$omp end parallel do
+    else
+       CALL zgemv('N', nloc, n+1, (-1.d0,0.d0), lanc_r, nloc, dots, 1, (1.d0,0.d0), start_vector, 1)
+    end IF
+  END SUBROUTINE basis_update
+
+
+  ! Copy the 1p (1h) entries of Krylov vector pp (the stored work vector) to every rank
   SUBROUTINE gather_r1(pp)
     INTEGER, INTENT(in) :: pp
     INTEGER(i8) :: s
     DO s = 1, 2
-       IF ( eom%my_start <= s .and. s <= eom%my_stop ) lanc_r1(s,pp) = lanc_r(s,pp)
+       IF ( eom%my_start <= s .and. s <= eom%my_stop ) lanc_r1(s,pp) = start_vector(s)
     end DO
     CALL mpi_allreduce(mpi_in_place, lanc_r1(:,pp), 2, mpi_complex16, mpi_sum, mpi_comm_world, ierror)
     CALL check_mpi(ierror, 'compute_right_eom_states', 'allreduce')

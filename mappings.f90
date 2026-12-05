@@ -1107,349 +1107,30 @@ SUBROUTINE setup_proc_mappings_paeom
 END SUBROUTINE setup_proc_mappings_paeom
 
 
-SUBROUTINE setup_proc_mappings_paeom3
-  use parallel
-  use constants
-  use configurations
-  use operator_storage
-  USE mem_tracker
-  
-  IMPLICIT NONE
-  INTEGER(i8) :: ltot_work, ltot_work1, work_pr_proc, curr_work, temp
-  INTEGER :: curr_proc, num_chan, ii
-  INTEGER :: ch3, ch,ch1,ch2, bra_confs, ket_confs, bra0,bra_confs0
-  INTEGER :: nx3,ny3,nz3,tz3, Nx1,Ny1,Nz1,Tz1
-  INTEGER :: a,b, c, c_count, cind1, nxc,nyc,nzc,tzc
-  INTEGER :: group_world, count_groups, procs_per_channel0
-  INTEGER, allocatable :: mapping0(:,:)
-  INTEGER, allocatable :: procs_per_channel(:)
-  INTEGER, allocatable :: reduced_index(:)
-  LOGICAL :: has_ch_been_added
-  REAL(dp) :: mix1
-
-  ! ppphh
-  ltot_work = eom_ndim2 ! first proc has all r_p and r_pph amplitudes
-  ltot_work1 = eom_ndim2 ! first proc has all r_p and r_pph amplitudes
-  mix1 = 1.5d0 ! use for load balancing (0 = balanced r3, ~5 = balanced r3_vec?)
-  DO ch3 = 1, channels_paeom3%number_confs
-     nx3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4)
-     
-     ch2 = ch2_paeom3(ch3)
-     ket_confs = number_2b(1,ch2)
-     
-     CALL number_3b_confs(nx3, ny3, nz3, tz3, 1, bra_confs) ! 1 for ppp
-     ltot_work = ltot_work + int(bra_confs,8)*int(ket_confs,8)
-     CALL number_3b_red_confs(nx3, ny3, nz3, tz3, 1, bra_confs) ! 1 for ppp
-     ltot_work1 = ltot_work1 + int(bra_confs,8)*int(ket_confs,8)
-  end DO
-  
-  work_pr_proc = int( (ltot_work + int(mix1*ltot_work1,8)) /num_procs, 8)
-  ALLOCATE( mapping0(1:num_procs, 1:channels_paeom3%number_confs) )
-  mapping0 = 0
-  
-  curr_work = eom_ndim2 ! first proc has all r_p and r_pph amplitudes
-  curr_proc = 0
-  DO ch3 = 1, channels_paeom3%number_confs
-     nx3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4)
-     
-     CALL number_3b_confs(nx3, ny3, nz3, tz3, 1, bra_confs) ! 1 for ppp
-     ch2 = ch2_paeom3(ch3)
-     ket_confs = number_2b(1,ch2)
-
-     ! !!!!!!!!!!!!!!!!!!!!!
-     ALLOCATE( reduced_index(bra_confs) )
-     reduced_index = 0
-     ii = 0
-     DO c = below_ef+1, tot_orbs
-        nxc = all_orbit%nx(c)
-        nyc = all_orbit%ny(c)
-        nzc = all_orbit%nz(c)
-        tzc = all_orbit%tz(c)
-        DO ch1 = 1, channels_2b%number_confs
-           IF ( number_2b(3,ch1) == 0 ) cycle
-           Nx1 = channels_2b%config_NxNyNz_Tz(4*ch1-3)
-           Ny1 = channels_2b%config_NxNyNz_Tz(4*ch1-2)
-           Nz1 = channels_2b%config_NxNyNz_Tz(4*ch1-1)
-           Tz1 = channels_2b%config_NxNyNz_Tz(4*ch1)
-           IF ( Nx1 + nxc /= nx3 ) cycle
-           IF ( Ny1 + nyc /= ny3 ) cycle
-           IF ( Nz1 + nzc /= nz3 ) cycle
-           IF ( 2*Tz1 + tzc /= tz3 ) cycle
-           bra_confs0 = number_2b(3,ch1)
-           DO bra0 = 1, bra_confs0
-              a = lookup_2b_configs(3,ch1)%ival2(1,bra0)
-              b = lookup_2b_configs(3,ch1)%ival2(2,bra0)
-              IF ( cut3b(a,b,c) ) cycle
-              ii = ii + 1
-              IF ( c < a ) reduced_index(ii) = 1
-           end DO
-           exit
-        end DO
-     end DO
-     ! !!!!!!!!!!!!!!!!!!!!!
-     
-     has_ch_been_added = .FALSE.
-     ii = 0
-     DO WHILE ( ii < bra_confs )
-        ii = ii + 1
-        temp = curr_work + int(ket_confs * (1 + mix1*reduced_index(ii)),8)
-        IF ( temp <= work_pr_proc .or. curr_proc == num_procs - 1 ) THEN
-           curr_work = temp
-           IF ( .not. has_ch_been_added ) THEN
-              has_ch_been_added = .TRUE.
-              mapping0(curr_proc+1, ch3) = 1
-           end IF
-        ELSE
-           has_ch_been_added = .FALSE.
-           curr_work = 0
-           curr_proc = curr_proc + 1
-           ii = ii - 1
-        end IF
-     end DO
-     DEALLOCATE( reduced_index )
-  end DO
-  CALL mpi_barrier(mpi_comm_world,ierror)
-  
-  
-  ! !!!!!!!!!!!!!!!!!!!!!!!!!!
-  ALLOCATE( procs_per_channel(1:channels_paeom3%number_confs) )
-  procs_per_channel = 0
-  DO ii = 1, num_procs
-     DO ch3 = 1, channels_paeom3%number_confs
-        IF ( mapping0(ii,ch3) == 0 ) cycle
-        procs_per_channel(ch3) = procs_per_channel(ch3) + 1
-     end DO
-  end DO
-  
-  count_groups = 0
-  DO ch3 = 1, channels_paeom3%number_confs
-     IF ( procs_per_channel(ch3) > 1 ) count_groups = count_groups + 1
-  end DO
-  
-  CALL mpi_comm_group(mpi_comm_world,group_world,ierror)
-  CALL mpi_barrier(mpi_comm_world,ierror)
-  ALLOCATE( group_paeom3(num_procs, channels_paeom3%number_confs) )
-  ALLOCATE( subcomm_paeom3(count_groups) )
-  group_paeom3 = 0
-  subcomm_paeom3 = 0
-  CALL mem_register('paeom3', REAL(channels_paeom3%number_confs * num_procs * 4.d0, dp))
-  CALL mem_register('paeom3', REAL(count_groups * 4.d0, dp))
-  ALLOCATE( group(count_groups) )
-  ALLOCATE( rank(count_groups) )
-  group = 0
-  rank  = 0
-  
-  count_groups = 0
-  DO ch3 = 1, channels_paeom3%number_confs
-     IF ( procs_per_channel(ch3) == 1 ) cycle
-     count_groups = count_groups + 1
-     procs_per_channel0 = procs_per_channel(ch3)
-     ALLOCATE( members(procs_per_channel0) )
-     
-     procs_per_channel0 = 0
-     DO ii = 1, num_procs
-        IF ( mapping0(ii, ch3) == 0 ) cycle
-        procs_per_channel0 = procs_per_channel0 + 1
-        members(procs_per_channel0) = ii-1
-        group_paeom3(ii, ch3) = count_groups
-     end DO
-     CALL mpi_group_incl(group_world, procs_per_channel0, members(:), group(count_groups), ierror)
-     CALL mpi_comm_create(mpi_comm_world, group(count_groups), subcomm_paeom3(count_groups), ierror)
-     
-     DEALLOCATE( members )
-  end DO
-  DEALLOCATE( group, rank, procs_per_channel )
-  CALL mpi_barrier(mpi_comm_world,ierror)
-  ! !!!!!!!!!!!!!!!!!!!!!!!!!!
-  
-  
-  ch3_paeom_min = channels_paeom3%number_confs
-  ch3_paeom_max = 0
-  DO ii = 1, num_procs
-     DO ch3 = 1, channels_paeom3%number_confs
-        IF ( mapping0(iam+1,ch3) == 0 ) cycle
-        IF ( ch3 < ch3_paeom_min ) ch3_paeom_min = ch3
-        IF ( ch3 > ch3_paeom_max ) ch3_paeom_max = ch3
-     end DO
-  end DO
-  DEALLOCATE( mapping0 )
-  CALL mpi_barrier(mpi_comm_world,ierror)
-
-  
-  ALLOCATE( clist_paeom3(ch3_paeom_min:ch3_paeom_max) )
-  ALLOCATE( climit_paeom3(ch3_paeom_min:ch3_paeom_max) ) ! max c
-  CALL mem_register('paeom3', REAL((ch3_paeom_max-ch3_paeom_min+1) * 4.d0, dp))
-  DO ch3 = ch3_paeom_min, ch3_paeom_max
-     nx3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4)
-     
-     c_count = 0
-     DO c = below_ef+1, tot_orbs
-        nxc = all_orbit%nx(c)
-        nyc = all_orbit%ny(c)
-        nzc = all_orbit%nz(c)
-        tzc = all_orbit%tz(c)
-        DO ch1 = 1, channels_2b%number_confs
-           IF ( number_2b(3,ch1) == 0 ) cycle
-           Nx1 = channels_2b%config_NxNyNz_Tz(4*ch1-3)
-           Ny1 = channels_2b%config_NxNyNz_Tz(4*ch1-2)
-           Nz1 = channels_2b%config_NxNyNz_Tz(4*ch1-1)
-           Tz1 = channels_2b%config_NxNyNz_Tz(4*ch1)
-           IF ( Nx1 + nxc /= nx3 ) cycle
-           IF ( Ny1 + nyc /= ny3 ) cycle
-           IF ( Nz1 + nzc /= nz3 ) cycle
-           IF ( 2*Tz1 + tzc /= tz3 ) cycle
-           c_count = c_count + 1
-           EXIT
-        end DO
-     end DO
-     climit_paeom3(ch3) = c_count
-     ALLOCATE( clist_paeom3(ch3)%ival2(c_count,2) )
-     clist_paeom3(ch3)%ival2 = 0
-     CALL mem_register('paeom3', REAL(2 * c_count * 4.d0, dp))
-     
-     c_count = 0
-     DO c = below_ef+1, tot_orbs
-        nxc = all_orbit%nx(c)
-        nyc = all_orbit%ny(c)
-        nzc = all_orbit%nz(c)
-        tzc = all_orbit%tz(c)
-        DO ch1 = 1, channels_2b%number_confs
-           IF ( number_2b(3,ch1) == 0 ) cycle
-           Nx1 = channels_2b%config_NxNyNz_Tz(4*ch1-3)
-           Ny1 = channels_2b%config_NxNyNz_Tz(4*ch1-2)
-           Nz1 = channels_2b%config_NxNyNz_Tz(4*ch1-1)
-           Tz1 = channels_2b%config_NxNyNz_Tz(4*ch1)
-           IF ( Nx1 + nxc /= nx3 ) cycle
-           IF ( Ny1 + nyc /= ny3 ) cycle
-           IF ( Nz1 + nzc /= nz3 ) cycle
-           IF ( 2*Tz1 + tzc /= tz3 ) cycle
-           c_count = c_count + 1
-           clist_paeom3(ch3)%ival2(c_count, 1) = c
-           clist_paeom3(ch3)%ival2(c_count, 2) = ch1
-           EXIT
-        end DO
-     end DO
-     
-  end DO
-
-  ALLOCATE( climits_paeom3(ch3_paeom_min:ch3_paeom_max, 1:2) )
-  CALL mem_register('paeom3', REAL(2 * (ch3_paeom_max-ch3_paeom_min+1) * 4.d0, dp))
-  ALLOCATE( mapping_paeom3(ch3_paeom_min:ch3_paeom_max) )
-  curr_work = eom_ndim2 ! first proc has all r_p and r_pph amplitudes
-  curr_proc = 0
-  num_chan  = 0
-  DO ch3 = 1, channels_paeom3%number_confs
-     nx3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4)
-
-     IF ( ch3_paeom_min <= ch3 .and. ch3 <= ch3_paeom_max ) then
-        climits_paeom3(ch3, 1) = climit_paeom3(ch3)+1
-        climits_paeom3(ch3, 2) = 0
-        ALLOCATE( mapping_paeom3(ch3)%ival2(climit_paeom3(ch3), 1:2) )
-        mapping_paeom3(ch3)%ival2 = 0
-        CALL mem_register('paeom3', REAL(2 * climit_paeom3(ch3) * 4.d0, dp))
-     end IF
-     ch2 = ch2_paeom3(ch3)
-     ket_confs = number_2b(1,ch2)
-     
-     cind1 = 0
-     DO c = below_ef+1, tot_orbs
-        nxc = all_orbit%nx(c)
-        nyc = all_orbit%ny(c)
-        nzc = all_orbit%nz(c)
-        tzc = all_orbit%tz(c)
-
-        ch1 = 0
-        DO ch = 1, channels_2b%number_confs
-           IF ( number_2b(3,ch) == 0 ) cycle
-           Nx1 = channels_2b%config_NxNyNz_Tz(4*ch-3)
-           Ny1 = channels_2b%config_NxNyNz_Tz(4*ch-2)
-           Nz1 = channels_2b%config_NxNyNz_Tz(4*ch-1)
-           Tz1 = channels_2b%config_NxNyNz_Tz(4*ch)
-           IF ( Nx1 + nxc /= nx3 ) cycle
-           IF ( Ny1 + nyc /= ny3 ) cycle
-           IF ( Nz1 + nzc /= nz3 ) cycle
-           IF ( 2*Tz1 + tzc /= tz3 ) cycle
-           ch1 = ch
-           cind1 = cind1 + 1
-           EXIT
-        end DO
-        IF ( ch1 == 0 ) cycle
-        bra_confs = number_2b(3,ch1)
-        
-        has_ch_been_added = .FALSE.        
-        ii = 0
-        DO WHILE ( ii < bra_confs )
-           ii = ii + 1
-           temp = curr_work + int(ket_confs,8)
-           IF ( c < lookup_2b_configs(3,ch1)%ival2(1,ii) ) temp = temp + int(mix1 * ket_confs,8)
-           
-           IF ( temp <= work_pr_proc .or. curr_proc == num_procs - 1 ) then
-              curr_work = temp
-              IF ( has_ch_been_added ) then
-                 IF ( curr_proc == iam ) then
-                    mapping_paeom3(ch3)%ival2(cind1,2) = ii
-                    IF ( cind1 > climits_paeom3(ch3, 2) ) climits_paeom3(ch3, 2) = cind1
-                 end IF
-              ELSE
-                 has_ch_been_added = .TRUE.
-                 IF ( curr_proc == iam ) then
-                    mapping_paeom3(ch3)%ival2(cind1,1) = ii
-                    mapping_paeom3(ch3)%ival2(cind1,2) = ii
-                    IF ( cind1 < climits_paeom3(ch3, 1) ) climits_paeom3(ch3, 1) = cind1
-                    IF ( cind1 > climits_paeom3(ch3, 2) ) climits_paeom3(ch3, 2) = cind1
-                 end IF
-              end IF
-           ELSE
-              has_ch_been_added = .false.
-              curr_work = 0
-              curr_proc = curr_proc + 1
-              ii = ii - 1
-           end IF
-        end DO
-        
-     end DO
-  end DO  
-  
-END SUBROUTINE setup_proc_mappings_paeom3
-
-
 SUBROUTINE setup_proc_mappings_paeomvec
   use parallel
   use configurations
   use operator_storage
   use constants
   USE mem_tracker
+  USE mpi_check
   implicit none
 
-  INTEGER :: curr_proc
-  INTEGER :: ch,ch3, ch1,ch2, bra, bra_confs,ket_confs
-  INTEGER :: nx3,ny3,nz3,tz3, nxc,nyc,nzc,tzc, Nx1,Ny1,Nz1,Tz1
-  INTEGER :: a,b, c,c_count, bra_min,bra_max
+  INTEGER :: curr_proc, ch, ch3, bra, bra_confs, p
   INTEGER(i8) :: ltot_work, work_pr_proc, curr_work, ii
-  
+  INTEGER(i8), ALLOCATABLE :: n3loc(:)
+
   ALLOCATE( eom%all_starts(num_procs) )
   ALLOCATE( eom%all_stops(num_procs) )
   eom%all_starts = eom_ndim
   eom%all_stops = 0
   CALL mem_register('paeom2', REAL(2 * num_procs * 8.d0, dp))
-  
+
   IF ( eom_approx == 0 ) then
-     
+
      ltot_work = eom_ndim2
      work_pr_proc = int( ltot_work/int(num_procs,8), 8 )
-     
+
      ! r1_a
      curr_proc = 0
      curr_work = 1
@@ -1460,13 +1141,13 @@ SUBROUTINE setup_proc_mappings_paeomvec
      ii = ii + 1
      eom%all_starts(curr_proc+1) = min(ii, eom%all_starts(curr_proc+1))
      eom%all_stops(curr_proc+1) = max(ii, eom%all_stops(curr_proc+1))
-     
+
      ! r2_abi
      DO ch = 1, channels_2b%number_confs
         IF ( number_2b(3,ch) == 0 ) cycle
         IF ( r2_paeom_ind(2*ch) == 0 ) cycle
         bra_confs = number_2b(3,ch)
-        
+
         bra = 0
         DO WHILE ( bra < bra_confs )
            curr_work = curr_work + 2
@@ -1483,79 +1164,28 @@ SUBROUTINE setup_proc_mappings_paeomvec
            end IF
         end DO
      end DO
-     
+
   ELSE
 
-     ! first proc has all r1 and r2
-     eom%all_starts(1) = 1
-     eom%all_stops(1) = eom_ndim2
-     ii = eom_ndim2
-     
-     ! CCDT STUFF     
-     DO ch3 = 1, channels_paeom3%number_confs
-        nx3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-3)
-        ny3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-2)
-        nz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4-1)
-        tz3 = channels_paeom3%config_NxNyNz_Tz(ch3*4)
-        
-        ch2 = ch2_paeom3(ch3)
-        ket_confs = number_2b(1,ch2)
-
-        c_count = 0
-        DO c = below_ef+1, tot_orbs
-           nxc = all_orbit%nx(c)
-           nyc = all_orbit%ny(c)
-           nzc = all_orbit%nz(c)
-           tzc = all_orbit%tz(c)
-           
-           DO ch1 = 1, channels_2b%number_confs
-              IF ( number_2b(3,ch1) == 0 ) cycle
-              Nx1 = channels_2b%config_NxNyNz_Tz(4*ch1-3)
-              Ny1 = channels_2b%config_NxNyNz_Tz(4*ch1-2)
-              Nz1 = channels_2b%config_NxNyNz_Tz(4*ch1-1)
-              Tz1 = channels_2b%config_NxNyNz_Tz(4*ch1)
-              IF ( Nx1 + nxc /= nx3 ) cycle
-              IF ( Ny1 + nyc /= ny3 ) cycle
-              IF ( Nz1 + nzc /= nz3 ) cycle
-              IF ( 2*Tz1 + tzc /= tz3 ) cycle
-              c_count = c_count + 1
-              
-              bra_confs = number_2b(3,ch1)
-              DO bra = 1, bra_confs
-                 a   = lookup_2b_configs(3,ch1)%ival2(1,bra)
-                 b   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-                 IF ( c >= a ) cycle
-                 
-                 IF ( ch3_paeom_min <= ch3 .and. ch3 <= ch3_paeom_max ) then
-                    IF ( climits_paeom3(ch3, 1) <= c_count .and. c_count <= climits_paeom3(ch3, 2) ) then
-                       bra_min = mapping_paeom3(ch3)%ival2(c_count,1)
-                       bra_max = mapping_paeom3(ch3)%ival2(c_count,2)
-                       IF ( bra_min <= bra .and. bra <= bra_max ) then
-                          eom%all_starts(iam+1) = min(ii+1, eom%all_starts(iam+1))
-                       end IF
-                    end IF
-                 end IF
-                 
-                 ii = ii + ket_confs
-                 
-                 IF ( ch3_paeom_min <= ch3 .and. ch3 <= ch3_paeom_max ) then
-                    IF ( climits_paeom3(ch3, 1) <= c_count .and. c_count <= climits_paeom3(ch3, 2) ) then
-                       bra_min = mapping_paeom3(ch3)%ival2(c_count,1)
-                       bra_max = mapping_paeom3(ch3)%ival2(c_count,2)
-                       IF ( bra_min <= bra .and. bra <= bra_max ) then
-                          eom%all_stops(iam+1) = max(ii, eom%all_stops(iam+1))
-                       end IF
-                    end IF
-                 end IF
-              end DO
-              EXIT
-              
-           end DO
-        end DO
+     ! first proc has all r1 and r2, then each rank's unique R3 elements in rank order
+     ALLOCATE( n3loc(num_procs) )
+     n3loc = 0
+     DO ch3 = ch3_paeom_min, ch3_paeom_max
+        n3loc(iam+1) = n3loc(iam+1) + n3_paeom3(2,ch3)
      end DO
-     
+     CALL mpi_allreduce(mpi_in_place,n3loc,num_procs,mpi_integer8,mpi_sum,mpi_comm_world,ierror)
+     CALL check_mpi(ierror, 'setup_proc_mappings_paeomvec', 'allreduce')
+     ii = eom_ndim2
+     DO p = 1, num_procs
+        eom%all_starts(p) = ii + 1
+        ii = ii + n3loc(p)
+        eom%all_stops(p) = ii
+     end DO
+     eom%all_starts(1) = 1
+     DEALLOCATE( n3loc )
+
   end IF
-  
+
   eom%my_start = eom%all_starts(iam + 1)
   eom%my_stop  = eom%all_stops(iam + 1)
 
@@ -1699,347 +1329,30 @@ SUBROUTINE setup_proc_mappings_preom
 END SUBROUTINE setup_proc_mappings_preom
 
 
-SUBROUTINE setup_proc_mappings_preom3
-  use parallel
-  use constants
-  use configurations
-  use operator_storage
-  USE mem_tracker
-  
-  IMPLICIT NONE
-  INTEGER(i8) :: ltot_work,ltot_work1, work_pr_proc, curr_work, temp
-  INTEGER :: curr_proc, num_chan, ii
-  INTEGER :: ch3, ch,ch1,ch2, bra_confs, ket_confs, ket0,ket_confs0,i
-  INTEGER :: nx3,ny3,nz3,tz3, Nx2,Ny2,Nz2,Tz2
-  INTEGER :: k, k_count, kind1, nxk,nyk,nzk,tzk
-  INTEGER :: group_world, count_groups, procs_per_channel0
-  INTEGER, allocatable :: mapping0(:,:)
-  INTEGER, allocatable :: procs_per_channel(:)
-  INTEGER, allocatable :: reduced_index(:)
-  LOGICAL :: has_ch_been_added
-  REAL(dp) :: mix1
-  
-  ! pphhh
-  ltot_work = eom_ndim2 ! first proc has all r_h and r_phh amplitudes
-  ltot_work1 = eom_ndim2 ! first proc has all r_h and r_phh amplitudes
-  mix1 = 1.5d0 ! use for load balancing (0 = balanced r3, ~5 = balanced r3_vec?)
-  DO ch3 = 1, channels_preom3%number_confs
-     nx3 = channels_preom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_preom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_preom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_preom3%config_NxNyNz_Tz(ch3*4)
-     
-     ch1 = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     
-     CALL number_3b_confs(nx3, ny3, nz3, tz3, 2, ket_confs) ! 1 for hhh
-     ltot_work = ltot_work + int(bra_confs,8)*int(ket_confs,8)
-     CALL number_3b_red_confs(nx3, ny3, nz3, tz3, 2, ket_confs) ! 1 for hhh
-     ltot_work1 = ltot_work1 + int(bra_confs,8)*int(ket_confs,8)
-  end DO
-
-  work_pr_proc = int( (ltot_work + int(mix1*ltot_work1,8)) /num_procs, 8)
-  ALLOCATE( mapping0(1:num_procs, 1:channels_preom3%number_confs) )
-  mapping0 = 0
-  
-  curr_work = eom_ndim2 ! first proc has all r_h and r_phh amplitudes
-  curr_proc = 0
-  DO ch3 = 1, channels_preom3%number_confs
-     nx3 = channels_preom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_preom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_preom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_preom3%config_NxNyNz_Tz(ch3*4)
-     
-     CALL number_3b_confs(nx3, ny3, nz3, tz3, 2, ket_confs) ! 1 for hhh
-     ch1 = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-
-     ! !!!!!!!!!!!!!!!!!!!!!
-     ALLOCATE( reduced_index(ket_confs) )
-     reduced_index = 0
-     ii = 0
-     DO k = 1, below_ef
-        nxk = all_orbit%nx(k)
-        nyk = all_orbit%ny(k)
-        nzk = all_orbit%nz(k)
-        tzk = all_orbit%tz(k)
-        DO ch2 = 1, channels_2b%number_confs
-           IF ( number_2b(1,ch2) == 0 ) cycle
-           Nx2 = channels_2b%config_NxNyNz_Tz(4*ch2-3)
-           Ny2 = channels_2b%config_NxNyNz_Tz(4*ch2-2)
-           Nz2 = channels_2b%config_NxNyNz_Tz(4*ch2-1)
-           Tz2 = channels_2b%config_NxNyNz_Tz(4*ch2)
-           IF ( Nx2 + nxk /= nx3 ) cycle
-           IF ( Ny2 + nyk /= ny3 ) cycle
-           IF ( Nz2 + nzk /= nz3 ) cycle
-           IF ( 2*Tz2 + tzk /= tz3 ) cycle
-           ket_confs0 = number_2b(1,ch2)
-           DO ket0 = 1, ket_confs0
-              ii = ii + 1
-              i = lookup_2b_configs(1,ch2)%ival2(1,ket0)
-              IF ( k < i ) reduced_index(ii) = 1
-           end DO
-           exit
-        end DO
-     end DO
-     ! !!!!!!!!!!!!!!!!!!!!!
-     
-     has_ch_been_added = .FALSE.
-     ii = 0
-     DO WHILE ( ii < ket_confs )
-        ii = ii + 1
-        temp = curr_work + int(bra_confs * (1 + mix1*reduced_index(ii)),8)
-        IF ( temp <= work_pr_proc .or. curr_proc == num_procs - 1 ) THEN
-           curr_work = temp
-           IF ( .not. has_ch_been_added ) THEN
-              has_ch_been_added = .TRUE.
-              mapping0(curr_proc+1, ch3) = 1
-           end IF
-        ELSE
-           has_ch_been_added = .FALSE.
-           curr_work = 0
-           curr_proc = curr_proc + 1
-           ii = ii - 1
-        end IF
-     end DO
-     DEALLOCATE( reduced_index )
-  end DO
-  CALL mpi_barrier(mpi_comm_world,ierror)
-  
-  
-  ! !!!!!!!!!!!!!!!!!!!!!!!!!!
-  ALLOCATE( procs_per_channel(1:channels_preom3%number_confs) )
-  procs_per_channel = 0
-  DO ii = 1, num_procs
-     DO ch3 = 1, channels_preom3%number_confs
-        IF ( mapping0(ii,ch3) == 0 ) cycle
-        procs_per_channel(ch3) = procs_per_channel(ch3) + 1
-     end DO
-  end DO
-  
-  count_groups = 0
-  DO ch3 = 1, channels_preom3%number_confs
-     IF ( procs_per_channel(ch3) > 1 ) count_groups = count_groups + 1
-  end DO
-  
-  CALL mpi_comm_group(mpi_comm_world,group_world,ierror)
-  CALL mpi_barrier(mpi_comm_world,ierror)
-  ALLOCATE( group_preom3(num_procs, channels_preom3%number_confs) )
-  ALLOCATE( subcomm_preom3(count_groups) )
-  group_preom3 = 0
-  subcomm_preom3 = 0
-  CALL mem_register('preom3', REAL(channels_preom3%number_confs * num_procs * 4.d0, dp))
-  CALL mem_register('preom3', REAL(count_groups * 4.d0, dp))
-  ALLOCATE( group(count_groups) )
-  ALLOCATE( rank(count_groups) )
-  group = 0
-  rank  = 0
-  
-  count_groups = 0
-  DO ch3 = 1, channels_preom3%number_confs
-     IF ( procs_per_channel(ch3) == 1 ) cycle
-     count_groups = count_groups + 1
-     procs_per_channel0 = procs_per_channel(ch3)
-     ALLOCATE( members(procs_per_channel0) )
-     
-     procs_per_channel0 = 0
-     DO ii = 1, num_procs
-        IF ( mapping0(ii, ch3) == 0 ) cycle
-        procs_per_channel0 = procs_per_channel0 + 1
-        members(procs_per_channel0) = ii-1
-        group_preom3(ii, ch3) = count_groups
-     end DO
-     CALL mpi_group_incl(group_world, procs_per_channel0, members(:), group(count_groups), ierror)
-     CALL mpi_comm_create(mpi_comm_world, group(count_groups), subcomm_preom3(count_groups), ierror)
-     
-     DEALLOCATE( members )
-  end DO
-  DEALLOCATE( group, rank, procs_per_channel )
-  CALL mpi_barrier(mpi_comm_world,ierror)
-  ! !!!!!!!!!!!!!!!!!!!!!!!!!!
-  
-  
-  ch3_preom_min = channels_preom3%number_confs
-  ch3_preom_max = 0
-  DO ii = 1, num_procs
-     DO ch3 = 1, channels_preom3%number_confs
-        IF ( mapping0(iam+1,ch3) == 0 ) cycle
-        IF ( ch3 < ch3_preom_min ) ch3_preom_min = ch3
-        IF ( ch3 > ch3_preom_max ) ch3_preom_max = ch3
-     end DO
-  end DO
-  DEALLOCATE( mapping0 )
-  CALL mpi_barrier(mpi_comm_world,ierror)
-
-  
-  ALLOCATE( klist_preom3(ch3_preom_min:ch3_preom_max) )
-  ALLOCATE( klimit_preom3(ch3_preom_min:ch3_preom_max) ) ! max k
-  CALL mem_register('preom3', REAL((ch3_preom_max-ch3_preom_min+1) * 4.d0, dp))
-  DO ch3 = ch3_preom_min, ch3_preom_max
-     nx3 = channels_preom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_preom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_preom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_preom3%config_NxNyNz_Tz(ch3*4)
-     
-     k_count = 0
-     DO k = 1, below_ef
-        nxk = all_orbit%nx(k)
-        nyk = all_orbit%ny(k)
-        nzk = all_orbit%nz(k)
-        tzk = all_orbit%tz(k)
-        DO ch2 = 1, channels_2b%number_confs
-           IF ( number_2b(1,ch2) == 0 ) cycle
-           Nx2 = channels_2b%config_NxNyNz_Tz(4*ch2-3)
-           Ny2 = channels_2b%config_NxNyNz_Tz(4*ch2-2)
-           Nz2 = channels_2b%config_NxNyNz_Tz(4*ch2-1)
-           Tz2 = channels_2b%config_NxNyNz_Tz(4*ch2)
-           IF ( Nx2 + nxk /= nx3 ) cycle
-           IF ( Ny2 + nyk /= ny3 ) cycle
-           IF ( Nz2 + nzk /= nz3 ) cycle
-           IF ( 2*Tz2 + tzk /= tz3 ) cycle
-           k_count = k_count + 1
-           EXIT
-        end DO
-     end DO
-     klimit_preom3(ch3) = k_count
-     ALLOCATE( klist_preom3(ch3)%ival2(k_count,2) )
-     klist_preom3(ch3)%ival2 = 0
-     CALL mem_register('preom3', REAL(2 * k_count * 4.d0, dp))
-     
-     k_count = 0
-     DO k = 1, below_ef
-        nxk = all_orbit%nx(k)
-        nyk = all_orbit%ny(k)
-        nzk = all_orbit%nz(k)
-        tzk = all_orbit%tz(k)
-        DO ch2 = 1, channels_2b%number_confs
-           IF ( number_2b(1,ch2) == 0 ) cycle
-           Nx2 = channels_2b%config_NxNyNz_Tz(4*ch2-3)
-           Ny2 = channels_2b%config_NxNyNz_Tz(4*ch2-2)
-           Nz2 = channels_2b%config_NxNyNz_Tz(4*ch2-1)
-           Tz2 = channels_2b%config_NxNyNz_Tz(4*ch2)
-           IF ( Nx2 + nxk /= nx3 ) cycle
-           IF ( Ny2 + nyk /= ny3 ) cycle
-           IF ( Nz2 + nzk /= nz3 ) cycle
-           IF ( 2*Tz2 + tzk /= tz3 ) cycle
-           k_count = k_count + 1
-           klist_preom3(ch3)%ival2(k_count, 1) = k
-           klist_preom3(ch3)%ival2(k_count, 2) = ch2
-           EXIT
-        end DO
-     end DO
-     
-  end DO
-
-  ALLOCATE( klimits_preom3(ch3_preom_min:ch3_preom_max, 1:2) )
-  CALL mem_register('preom3', REAL(2 * (ch3_preom_max-ch3_preom_min+1) * 4.d0, dp))
-  ALLOCATE( mapping_preom3(ch3_preom_min:ch3_preom_max) )
-  curr_work = eom_ndim2 ! first proc has all r_h and r_phh amplitudes
-  curr_proc = 0
-  num_chan  = 0
-  DO ch3 = 1, channels_preom3%number_confs
-     nx3 = channels_preom3%config_NxNyNz_Tz(ch3*4-3)
-     ny3 = channels_preom3%config_NxNyNz_Tz(ch3*4-2)
-     nz3 = channels_preom3%config_NxNyNz_Tz(ch3*4-1)
-     tz3 = channels_preom3%config_NxNyNz_Tz(ch3*4)
-
-     IF ( ch3_preom_min <= ch3 .and. ch3 <= ch3_preom_max ) then
-        klimits_preom3(ch3, 1) = klimit_preom3(ch3)+1
-        klimits_preom3(ch3, 2) = 0
-        ALLOCATE( mapping_preom3(ch3)%ival2(klimit_preom3(ch3), 1:2) )
-        mapping_preom3(ch3)%ival2 = 0
-        CALL mem_register('preom3', REAL(2 * klimit_preom3(ch3) * 4.d0, dp))
-     end IF
-     ch1 = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     
-     kind1 = 0
-     DO k = 1, below_ef
-        nxk = all_orbit%nx(k)
-        nyk = all_orbit%ny(k)
-        nzk = all_orbit%nz(k)
-        tzk = all_orbit%tz(k)
-
-        ch2 = 0
-        DO ch = 1, channels_2b%number_confs
-           IF ( number_2b(1,ch) == 0 ) cycle
-           Nx2 = channels_2b%config_NxNyNz_Tz(4*ch-3)
-           Ny2 = channels_2b%config_NxNyNz_Tz(4*ch-2)
-           Nz2 = channels_2b%config_NxNyNz_Tz(4*ch-1)
-           Tz2 = channels_2b%config_NxNyNz_Tz(4*ch)
-           IF ( Nx2 + nxk /= nx3 ) cycle
-           IF ( Ny2 + nyk /= ny3 ) cycle
-           IF ( Nz2 + nzk /= nz3 ) cycle
-           IF ( 2*Tz2 + tzk /= tz3 ) cycle
-           ch2 = ch
-           kind1 = kind1 + 1
-           EXIT
-        end DO
-        IF ( ch2 == 0 ) cycle
-        ket_confs = number_2b(1,ch2)
-        
-        has_ch_been_added = .FALSE.        
-        ii = 0
-        DO WHILE ( ii < ket_confs )
-           ii = ii + 1
-           temp = curr_work + int(bra_confs,8)
-           IF ( k < lookup_2b_configs(1,ch2)%ival2(1,ii) ) temp = temp + int(mix1 * bra_confs,8)
-           
-           IF ( temp <= work_pr_proc .or. curr_proc == num_procs - 1 ) then
-              curr_work = temp
-              IF ( has_ch_been_added ) then
-                 IF ( curr_proc == iam ) then
-                    mapping_preom3(ch3)%ival2(kind1,2) = ii
-                    IF ( kind1 > klimits_preom3(ch3, 2) ) klimits_preom3(ch3, 2) = kind1
-                 end IF
-              ELSE
-                 has_ch_been_added = .TRUE.
-                 IF ( curr_proc == iam ) then
-                    mapping_preom3(ch3)%ival2(kind1,1) = ii
-                    mapping_preom3(ch3)%ival2(kind1,2) = ii
-                    IF ( kind1 < klimits_preom3(ch3, 1) ) klimits_preom3(ch3, 1) = kind1
-                    IF ( kind1 > klimits_preom3(ch3, 2) ) klimits_preom3(ch3, 2) = kind1
-                 end IF
-              end IF
-           ELSE
-              has_ch_been_added = .false.
-              curr_work = 0
-              curr_proc = curr_proc + 1
-              ii = ii - 1
-           end IF
-        end DO
-        
-     end DO
-  end DO
-  
-END SUBROUTINE setup_proc_mappings_preom3
-
-
 SUBROUTINE setup_proc_mappings_preomvec
   use parallel
   use configurations
   use operator_storage
   use constants
   USE mem_tracker
+  USE mpi_check
   implicit none
 
-  INTEGER :: curr_proc
-  INTEGER :: ch,ch3, ch1,ch2, ket, bra_confs,ket_confs
-  INTEGER :: nx3,ny3,nz3,tz3, nxk,nyk,nzk,tzk, Nx2,Ny2,Nz2,Tz2
-  INTEGER :: i,j, k,k_count, ket_min,ket_max
+  INTEGER :: curr_proc, ch, ch3, ket, ket_confs, p
   INTEGER(i8) :: ltot_work, work_pr_proc, curr_work, ii
-  
+  INTEGER(i8), ALLOCATABLE :: n3loc(:)
+
   ALLOCATE( eom%all_starts(num_procs) )
   ALLOCATE( eom%all_stops(num_procs) )
   eom%all_starts = eom_ndim
   eom%all_stops = 0
   CALL mem_register('preom2', REAL(2 * num_procs * 8.d0, dp))
-  
+
   IF ( eom_approx == 0 ) then
-     
+
      ltot_work = eom_ndim2
      work_pr_proc = int( ltot_work/int(num_procs,8), 8 )
-     
+
      ! r1_i
      curr_proc = 0
      curr_work = 1
@@ -2050,13 +1363,13 @@ SUBROUTINE setup_proc_mappings_preomvec
      ii = ii + 1
      eom%all_starts(curr_proc+1) = min(ii, eom%all_starts(curr_proc+1))
      eom%all_stops(curr_proc+1) = max(ii, eom%all_stops(curr_proc+1))
-     
-     ! r2_bij
+
+     ! r2_aij
      DO ch = 1, channels_2b%number_confs
         IF ( number_2b(1,ch) == 0 ) cycle
         IF ( r2_preom_ind(2*ch) == 0 ) cycle
         ket_confs = number_2b(1,ch)
-        
+
         ket = 0
         DO WHILE ( ket < ket_confs )
            curr_work = curr_work + 2
@@ -2073,79 +1386,28 @@ SUBROUTINE setup_proc_mappings_preomvec
            end IF
         end DO
      end DO
-     
+
   ELSE
 
-     ! first proc has all r1 and r2
-     eom%all_starts(1) = 1
-     eom%all_stops(1) = eom_ndim2
-     ii = eom_ndim2
-     
-     ! CCDT STUFF
-     DO ch3 = 1, channels_preom3%number_confs
-        nx3 = channels_preom3%config_NxNyNz_Tz(ch3*4-3)
-        ny3 = channels_preom3%config_NxNyNz_Tz(ch3*4-2)
-        nz3 = channels_preom3%config_NxNyNz_Tz(ch3*4-1)
-        tz3 = channels_preom3%config_NxNyNz_Tz(ch3*4)
-        
-        ch1 = ch1_preom3(ch3)
-        bra_confs = number_2b(3,ch1)
-
-        k_count = 0
-        DO k = 1, below_ef
-           nxk = all_orbit%nx(k)
-           nyk = all_orbit%ny(k)
-           nzk = all_orbit%nz(k)
-           tzk = all_orbit%tz(k)
-           
-           DO ch2 = 1, channels_2b%number_confs
-              IF ( number_2b(1,ch2) == 0 ) cycle
-              Nx2 = channels_2b%config_NxNyNz_Tz(4*ch2-3)
-              Ny2 = channels_2b%config_NxNyNz_Tz(4*ch2-2)
-              Nz2 = channels_2b%config_NxNyNz_Tz(4*ch2-1)
-              Tz2 = channels_2b%config_NxNyNz_Tz(4*ch2)
-              IF ( Nx2 + nxk /= nx3 ) cycle
-              IF ( Ny2 + nyk /= ny3 ) cycle
-              IF ( Nz2 + nzk /= nz3 ) cycle
-              IF ( 2*Tz2 + tzk /= tz3 ) cycle
-              k_count = k_count + 1
-              
-              ket_confs = number_2b(1,ch2)
-              DO ket = 1, ket_confs
-                 i   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-                 j   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-                 IF ( k >= i ) cycle
-                 
-                 IF ( ch3_preom_min <= ch3 .and. ch3 <= ch3_preom_max ) then
-                    IF ( klimits_preom3(ch3, 1) <= k_count .and. k_count <= klimits_preom3(ch3, 2) ) then
-                       ket_min = mapping_preom3(ch3)%ival2(k_count,1)
-                       ket_max = mapping_preom3(ch3)%ival2(k_count,2)
-                       IF ( ket_min <= ket .and. ket <= ket_max ) then
-                          eom%all_starts(iam+1) = min(ii+1, eom%all_starts(iam+1))
-                       end IF
-                    end IF
-                 end IF
-                 
-                 ii = ii + bra_confs
-                 
-                 IF ( ch3_preom_min <= ch3 .and. ch3 <= ch3_preom_max ) then
-                    IF ( klimits_preom3(ch3, 1) <= k_count .and. k_count <= klimits_preom3(ch3, 2) ) then
-                       ket_min = mapping_preom3(ch3)%ival2(k_count,1)
-                       ket_max = mapping_preom3(ch3)%ival2(k_count,2)
-                       IF ( ket_min <= ket .and. ket <= ket_max ) then
-                          eom%all_stops(iam+1) = max(ii, eom%all_stops(iam+1))
-                       end IF
-                    end IF
-                 end IF
-              end DO
-              EXIT
-              
-           end DO
-        end DO
+     ! first proc has all r1 and r2, then each rank's unique R3 elements in rank order
+     ALLOCATE( n3loc(num_procs) )
+     n3loc = 0
+     DO ch3 = ch3_preom_min, ch3_preom_max
+        n3loc(iam+1) = n3loc(iam+1) + n3_preom3(2,ch3)
      end DO
-     
+     CALL mpi_allreduce(mpi_in_place,n3loc,num_procs,mpi_integer8,mpi_sum,mpi_comm_world,ierror)
+     CALL check_mpi(ierror, 'setup_proc_mappings_preomvec', 'allreduce')
+     ii = eom_ndim2
+     DO p = 1, num_procs
+        eom%all_starts(p) = ii + 1
+        ii = ii + n3loc(p)
+        eom%all_stops(p) = ii
+     end DO
+     eom%all_starts(1) = 1
+     DEALLOCATE( n3loc )
+
   end IF
-  
+
   eom%my_start = eom%all_starts(iam + 1)
   eom%my_stop  = eom%all_stops(iam + 1)
 

@@ -130,158 +130,231 @@ end SUBROUTINE setup_preom_amplitudes
 
 
 SUBROUTINE setup_preom3_amplitudes(ndim3)
+  USE parallel
   USE single_particle_orbits
   USE configurations
   USE constants
   USE operator_storage
-  USE ang_mom_functions
   USE mem_tracker
   USE mpi_check
-  
+
   IMPLICIT NONE
   INTEGER(i8), INTENT(OUT) :: ndim3
-  INTEGER :: number_channels, ch3,ch1,ch2
-  INTEGER :: i,j,k, k1,k2,k3,k4, iind
-  INTEGER :: nx3,ny3,nz3,tz3, Nx1,Ny1,Nz1,Tz1
-  INTEGER :: ket, bra_confs,ket_confs
-  INTEGER :: ket_min,ket_max
-  LOGICAL :: ch_added
+  INTEGER :: ch1,ch2,ch3, nch3, i,j,k, ket, nrow,nrow_u, bra_confs, iind, n
+  INTEGER :: nx3,ny3,nz3,tz3, Nx2,Ny2,Nz2,Tz2, Nlo,Nhi,Tlo,Thi, olo,ohi
+  INTEGER :: n3lo,n3hi, t3lo,t3hi
+  INTEGER, ALLOCATABLE :: ch2b(:,:,:,:), owner(:)
+  INTEGER(i8), ALLOCATABLE :: cnt(:,:,:,:,:)
+  INTEGER(i8) :: tot, cum, mine(2), maxmine
+  REAL(dp) :: per_proc
 
   cut_3b = eom3_cut
-  
-  n3min = 1000
-  n3max = -1000
-  t3min = 1000
-  t3max = -1000
-  DO i = 1, below_ef-2
-     DO j = i+1, below_ef-1
-        DO k = j+1, below_ef
-           IF ( all_orbit%nx(i) + all_orbit%nx(j) + all_orbit%nx(k) > n3max ) &
-                n3max = all_orbit%nx(i) + all_orbit%nx(j) + all_orbit%nx(k)
-           IF ( all_orbit%nx(i) + all_orbit%nx(j) + all_orbit%nx(k) < n3min ) &
-                n3min = all_orbit%nx(i) + all_orbit%nx(j) + all_orbit%nx(k)
-           IF ( all_orbit%tz(i) + all_orbit%tz(j) + all_orbit%tz(k) > t3max ) &
-                t3max = all_orbit%tz(i) + all_orbit%tz(j) + all_orbit%tz(k)
-           IF ( all_orbit%tz(i) + all_orbit%tz(j) + all_orbit%tz(k) < t3min ) &
-                t3min = all_orbit%tz(i) + all_orbit%tz(j) + all_orbit%tz(k)
-        end DO
-     end DO
-  end DO
-  
-  number_channels = 0
-  DO nx3 = n3min, n3max
-     DO ny3 = n3min, n3max
-        DO nz3 = n3min, n3max
-           DO tz3 = t3min, t3max, 2
-              CALL number_3b_confs(nx3, ny3, nz3, tz3, 2, ket_confs) ! 2 for hhh
-              IF ( ket_confs <= 0 ) cycle
-              
-              DO ch1 = 1, channels_2b%number_confs
-                 IF ( number_2b(3,ch1) == 0 ) cycle
-                 Nx1 = channels_2b%config_NxNyNz_Tz(ch1*4-3)
-                 Ny1 = channels_2b%config_NxNyNz_Tz(ch1*4-2)
-                 Nz1 = channels_2b%config_NxNyNz_Tz(ch1*4-1)
-                 Tz1 = channels_2b%config_NxNyNz_Tz(ch1*4)
-                 IF ( nx3 - Nx1 /= nx_preom ) cycle
-                 IF ( ny3 - Ny1 /= ny_preom ) cycle
-                 IF ( nz3 - Nz1 /= nz_preom ) cycle
-                 IF ( tz3 - 2*Tz1 /= tz_preom ) cycle
-                 number_channels = number_channels + 1
-                 exit
-              end DO
-              
-           end DO
-        end DO
-     end DO
-  end DO
-  channels_preom3%number_confs = number_channels
 
-  ALLOCATE( channels_preom3%config_NxNyNz_Tz(4*number_channels) )
-  CALL mem_register('preom3', REAL(4 * number_channels * 4.d0, dp))
-  ALLOCATE( ch1_preom3(number_channels) )
-  ch1_preom3 = 0
-  CALL mem_register('preom3', REAL(number_channels * 4.d0, dp))
-  
-  number_channels = 0
-  ndim3 = 0
-  DO nx3 = n3min, n3max
-     DO ny3 = n3min, n3max
-        DO nz3 = n3min, n3max
-           DO tz3 = t3min, t3max, 2
-              CALL number_3b_confs(nx3, ny3, nz3, tz3, 2, ket_confs) ! 1 for ppp
-              IF ( ket_confs <= 0 ) cycle
-              
-              ch_added = .FALSE.
-              DO ch1 = 1, channels_2b%number_confs
-                 IF ( number_2b(3,ch1) == 0 ) cycle
-                 bra_confs = number_2b(3,ch1)
-                 Nx1 = channels_2b%config_NxNyNz_Tz(ch1*4-3)
-                 Ny1 = channels_2b%config_NxNyNz_Tz(ch1*4-2)
-                 Nz1 = channels_2b%config_NxNyNz_Tz(ch1*4-1)
-                 Tz1 = channels_2b%config_NxNyNz_Tz(ch1*4)
-                 IF ( nx3 - Nx1 /= nx_preom ) cycle
-                 IF ( ny3 - Ny1 /= ny_preom ) cycle
-                 IF ( nz3 - Nz1 /= nz_preom ) cycle
-                 IF ( tz3 - 2*Tz1 /= tz_preom ) cycle
-                 ndim3 = ndim3 + bra_confs*ket_confs
-                 number_channels = number_channels + 1
-                 ch1_preom3(number_channels) = ch1
-                 ch_added = .TRUE.
-                 exit
-              end DO
-              IF ( .not. ch_added ) cycle
-              ch3 = number_channels
-              
-              k1 = ch3*4 - 3
-              k2 = ch3*4 - 2
-              k3 = ch3*4 - 1
-              k4 = ch3*4
-              channels_preom3%config_NxNyNz_Tz(k1) = nx3
-              channels_preom3%config_NxNyNz_Tz(k2) = ny3
-              channels_preom3%config_NxNyNz_Tz(k3) = nz3
-              channels_preom3%config_NxNyNz_Tz(k4) = tz3
-              
-           end DO
-        end DO
+  ! 2b channel of a total (Nx,Ny,Nz,Tz)
+  Nlo = 1000
+  Nhi = -1000
+  Tlo = 1000
+  Thi = -1000
+  DO ch1 = 1, channels_2b%number_confs
+     Nlo = min(Nlo, minval(channels_2b%config_NxNyNz_Tz(4*ch1-3:4*ch1-1)))
+     Nhi = max(Nhi, maxval(channels_2b%config_NxNyNz_Tz(4*ch1-3:4*ch1-1)))
+     Tlo = min(Tlo, channels_2b%config_NxNyNz_Tz(4*ch1))
+     Thi = max(Thi, channels_2b%config_NxNyNz_Tz(4*ch1))
+  end DO
+  ALLOCATE( ch2b(Nlo:Nhi, Nlo:Nhi, Nlo:Nhi, Tlo:Thi) )
+  ch2b = 0
+  DO ch1 = 1, channels_2b%number_confs
+     ch2b(channels_2b%config_NxNyNz_Tz(4*ch1-3), channels_2b%config_NxNyNz_Tz(4*ch1-2), &
+          channels_2b%config_NxNyNz_Tz(4*ch1-1), channels_2b%config_NxNyNz_Tz(4*ch1)) = ch1
+  end DO
+
+  ! hhh cells: (stored, unique) element counts, hh channels split over ranks
+  olo = minval( (/ all_orbit%nx(1:below_ef), all_orbit%ny(1:below_ef), all_orbit%nz(1:below_ef) /) )
+  ohi = maxval( (/ all_orbit%nx(1:below_ef), all_orbit%ny(1:below_ef), all_orbit%nz(1:below_ef) /) )
+  n3lo = Nlo + olo
+  n3hi = Nhi + ohi
+  t3lo = 2*Tlo - 1
+  t3hi = 2*Thi + 1
+  ALLOCATE( cnt(2, n3lo:n3hi, n3lo:n3hi, n3lo:n3hi, t3lo:t3hi) )
+  cnt = 0
+  DO ch2 = 1, channels_2b%number_confs
+     IF ( number_2b(1,ch2) == 0 ) cycle
+     IF ( mod(ch2-1, num_procs) /= iam ) cycle
+     Nx2 = channels_2b%config_NxNyNz_Tz(4*ch2-3)
+     Ny2 = channels_2b%config_NxNyNz_Tz(4*ch2-2)
+     Nz2 = channels_2b%config_NxNyNz_Tz(4*ch2-1)
+     Tz2 = channels_2b%config_NxNyNz_Tz(4*ch2)
+     DO i = 1, below_ef
+        nx3 = Nx2 + all_orbit%nx(i)
+        ny3 = Ny2 + all_orbit%ny(i)
+        nz3 = Nz2 + all_orbit%nz(i)
+        tz3 = 2*Tz2 + all_orbit%tz(i)
+        ch1 = pp_ch(nx3, ny3, nz3, tz3)
+        IF ( ch1 == 0 ) cycle
+        CALL count_rows(i, ch2, nrow, nrow_u)
+        cnt(1,nx3,ny3,nz3,tz3) = cnt(1,nx3,ny3,nz3,tz3) + int(nrow,8)*int(number_2b(3,ch1),8)
+        cnt(2,nx3,ny3,nz3,tz3) = cnt(2,nx3,ny3,nz3,tz3) + int(nrow_u,8)*int(number_2b(3,ch1),8)
      end DO
   end DO
-  IF ( iam == 0 ) write(6,'(A19,26x,I14)') 'PR-EOM3 dimension:', ndim3  
-  
-  
-  ! Setup PA_EOM3 mapping
-  CALL setup_proc_mappings_preom3
-  CALL mem_report('PR-EOM3 structures')
-
-
-  ndim3 = 0
-  ALLOCATE( r3_preom(ch3_preom_min:ch3_preom_max) )
-  DO ch3 = ch3_preom_min, ch3_preom_max
-     ALLOCATE( r3_preom(ch3)%val1(klimits_preom3(ch3,1):klimits_preom3(ch3,2)) )    
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i         = klist_preom3(ch3)%ival2(iind,1)
-        ch2       = klist_preom3(ch3)%ival2(iind,2)
-        ket_min   = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max   = mapping_preom3(ch3)%ival2(iind,2)
-        ch1       = ch1_preom3(ch3)
-        bra_confs = number_2b(3,ch1)
-        ALLOCATE( r3_preom(ch3)%val1(iind)%cval(bra_confs,ket_min:ket_max) )
-        r3_preom(ch3)%val1(iind)%cval = 0.d0
-        CALL mem_register('preom3', REAL(bra_confs*(ket_max-ket_min+1) * 16.d0, dp))
-        
-        DO ket = ket_min, ket_max
-           j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-           k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-           IF ( i >= j ) cycle
-           ndim3 = ndim3 + bra_confs
-        end DO
-        
-     end DO
-  end DO
-  CALL mpi_allreduce(mpi_in_place,ndim3,1,mpi_integer8,mpi_sum,mpi_comm_world,ierror)
+  CALL mpi_allreduce(mpi_in_place,cnt,size(cnt),mpi_integer8,mpi_sum,mpi_comm_world,ierror)
   CALL check_mpi(ierror, 'setup_preom3_amplitudes', 'allreduce')
-  IF ( iam == 0 ) write(6,'(A26,19x,I14)') 'PR-EOM3 vector dimension:', ndim3
+
+  ! ch3 channels in cell order
+  nch3 = count( cnt(1,:,:,:,:) > 0 )
+  channels_preom3%number_confs = nch3
+  ALLOCATE( channels_preom3%config_NxNyNz_Tz(4*nch3) )
+  ALLOCATE( ch1_preom3(nch3), n3_preom3(2,nch3), owner(nch3) )
+  CALL mem_register('preom3', REAL(nch3 * 7 * 4.d0, dp))
+  ch3 = 0
+  DO nx3 = n3lo, n3hi
+     DO ny3 = n3lo, n3hi
+        DO nz3 = n3lo, n3hi
+           DO tz3 = t3lo, t3hi
+              IF ( cnt(1,nx3,ny3,nz3,tz3) == 0 ) cycle
+              ch3 = ch3 + 1
+              channels_preom3%config_NxNyNz_Tz(4*ch3-3:4*ch3) = (/ nx3, ny3, nz3, tz3 /)
+              ch1_preom3(ch3) = pp_ch(nx3, ny3, nz3, tz3)
+              n3_preom3(:,ch3) = cnt(:,nx3,ny3,nz3,tz3)
+           end DO
+        end DO
+     end DO
+  end DO
+  ndim3 = sum( n3_preom3(2,:) )
+  tot = sum( n3_preom3(1,:) )
+
+  ! whole channels, contiguous per rank, balanced on stored elements
+  per_proc = max( REAL(tot,dp), 1.d0 ) / REAL(num_procs,dp)
+  cum = 0
+  DO ch3 = 1, nch3
+     owner(ch3) = min( num_procs-1, int( (REAL(cum,dp) + 0.5d0*REAL(n3_preom3(1,ch3),dp)) / per_proc ) )
+     cum = cum + n3_preom3(1,ch3)
+  end DO
+  ch3_preom_min = 1
+  ch3_preom_max = 0
+  DO ch3 = 1, nch3
+     IF ( owner(ch3) /= iam ) cycle
+     IF ( ch3_preom_max == 0 ) ch3_preom_min = ch3
+     ch3_preom_max = ch3
+  end DO
+
+  ! local blocks: i -> rows (jk) of r3_preom(ch3)%val1(iind)%cval(bc, row)
+  ALLOCATE( klist_preom3(ch3_preom_min:ch3_preom_max), klimit_preom3(ch3_preom_min:ch3_preom_max) )
+  ALLOCATE( rows_preom3(ch3_preom_min:ch3_preom_max), r3_preom(ch3_preom_min:ch3_preom_max) )
+  mine = 0
+  DO ch3 = ch3_preom_min, ch3_preom_max
+     nx3 = channels_preom3%config_NxNyNz_Tz(4*ch3-3)
+     ny3 = channels_preom3%config_NxNyNz_Tz(4*ch3-2)
+     nz3 = channels_preom3%config_NxNyNz_Tz(4*ch3-1)
+     tz3 = channels_preom3%config_NxNyNz_Tz(4*ch3)
+     bra_confs = number_2b(3,ch1_preom3(ch3))
+
+     n = 0
+     DO i = 1, below_ef
+        ch2 = hh_ch(i)
+        IF ( ch2 == 0 ) cycle
+        CALL count_rows(i, ch2, nrow, nrow_u)
+        IF ( nrow > 0 ) n = n + 1
+     end DO
+     klimit_preom3(ch3) = n
+     ALLOCATE( klist_preom3(ch3)%ival2(n,2) )
+     ALLOCATE( rows_preom3(ch3)%r(n), rows_preom3(ch3)%inv(1:below_ef) )
+     ALLOCATE( r3_preom(ch3)%val1(n) )
+     rows_preom3(ch3)%inv = 0
+     CALL mem_register('preom3', REAL((3*n + below_ef) * 4.d0, dp))
+
+     iind = 0
+     DO i = 1, below_ef
+        ch2 = hh_ch(i)
+        IF ( ch2 == 0 ) cycle
+        CALL count_rows(i, ch2, nrow, nrow_u)
+        IF ( nrow == 0 ) cycle
+        iind = iind + 1
+        klist_preom3(ch3)%ival2(iind,1) = i
+        klist_preom3(ch3)%ival2(iind,2) = ch2
+        rows_preom3(ch3)%inv(i) = iind
+        rows_preom3(ch3)%r(iind)%n = nrow
+        ALLOCATE( rows_preom3(ch3)%r(iind)%row(nrow), rows_preom3(ch3)%r(iind)%inv(number_2b(1,ch2)) )
+        rows_preom3(ch3)%r(iind)%inv = 0
+        nrow = 0
+        DO ket = 1, number_2b(1,ch2)
+           j = lookup_2b_configs(1,ch2)%ival2(1,ket)
+           k = lookup_2b_configs(1,ch2)%ival2(2,ket)
+           IF ( i == j .or. i == k ) cycle
+           IF ( cut3b(i,j,k) ) cycle
+           nrow = nrow + 1
+           rows_preom3(ch3)%r(iind)%row(nrow) = ket
+           rows_preom3(ch3)%r(iind)%inv(ket) = nrow
+        end DO
+        CALL mem_register('preom3', REAL((nrow + number_2b(1,ch2)) * 4.d0, dp))
+        ALLOCATE( r3_preom(ch3)%val1(iind)%cval(bra_confs,nrow) )
+        r3_preom(ch3)%val1(iind)%cval = 0.d0
+        CALL mem_register('preom3', REAL(bra_confs,dp) * REAL(nrow,dp) * 16.d0)
+     end DO
+     mine = mine + n3_preom3(:,ch3)
+  end DO
+
+  maxmine = mine(1)
+  CALL mpi_allreduce(mpi_in_place,maxmine,1,mpi_integer8,mpi_max,mpi_comm_world,ierror)
+  CALL check_mpi(ierror, 'setup_preom3_amplitudes', 'allreduce')
+  IF ( iam == 0 ) then
+     write(6,'(A19,26x,I14)') 'PR-EOM3 dimension:', ndim3
+     write(6,'(A23,22x,I14,A10,I8,A10)') 'PR-EOM3 stored (r3):', tot, ' in', nch3, ' channels'
+     write(6,'(A30,15x,F14.2)') 'PR-EOM3 max/mean rank stored:', REAL(maxmine,dp) / max(REAL(tot,dp)/num_procs, 1.d0)
+  end IF
   CALL mem_report('PR-EOM3 amplitudes')
-  
+  DEALLOCATE( ch2b, cnt, owner )
+
+CONTAINS
+
+  ! pp channel of (bc) for hhh cell (x,y,z,t): cell - target
+  INTEGER FUNCTION pp_ch(x, y, z, t)
+    INTEGER, INTENT(IN) :: x, y, z, t
+    INTEGER :: Nx1, Ny1, Nz1, Tz1
+    pp_ch = 0
+    Nx1 = x - nx_preom
+    Ny1 = y - ny_preom
+    Nz1 = z - nz_preom
+    IF ( mod(t - tz_preom, 2) /= 0 ) return
+    Tz1 = (t - tz_preom)/2
+    IF ( min(Nx1,Ny1,Nz1) < Nlo .or. max(Nx1,Ny1,Nz1) > Nhi .or. Tz1 < Tlo .or. Tz1 > Thi ) return
+    pp_ch = ch2b(Nx1, Ny1, Nz1, Tz1)
+    IF ( pp_ch == 0 ) return
+    IF ( number_2b(3,pp_ch) == 0 ) pp_ch = 0
+  END FUNCTION pp_ch
+
+  ! hh channel of (jk) for lone hole p in the current cell (nx3,ny3,nz3,tz3)
+  INTEGER FUNCTION hh_ch(p)
+    INTEGER, INTENT(IN) :: p
+    INTEGER :: Nx1, Ny1, Nz1, Tz1
+    hh_ch = 0
+    Nx1 = nx3 - all_orbit%nx(p)
+    Ny1 = ny3 - all_orbit%ny(p)
+    Nz1 = nz3 - all_orbit%nz(p)
+    IF ( mod(tz3 - all_orbit%tz(p), 2) /= 0 ) return
+    Tz1 = (tz3 - all_orbit%tz(p))/2
+    IF ( min(Nx1,Ny1,Nz1) < Nlo .or. max(Nx1,Ny1,Nz1) > Nhi .or. Tz1 < Tlo .or. Tz1 > Thi ) return
+    hh_ch = ch2b(Nx1, Ny1, Nz1, Tz1)
+    IF ( hh_ch == 0 ) return
+    IF ( number_2b(1,hh_ch) == 0 ) hh_ch = 0
+  END FUNCTION hh_ch
+
+  ! stored (jk) rows for lone hole p: Pauli-allowed and inside the cut; unique ones have p < j
+  SUBROUTINE count_rows(p, ch, nr, nu)
+    INTEGER, INTENT(IN) :: p, ch
+    INTEGER, INTENT(OUT) :: nr, nu
+    INTEGER :: kt, q, r
+    nr = 0
+    nu = 0
+    DO kt = 1, number_2b(1,ch)
+       q = lookup_2b_configs(1,ch)%ival2(1,kt)
+       r = lookup_2b_configs(1,ch)%ival2(2,kt)
+       IF ( p == q .or. p == r ) cycle
+       IF ( cut3b(p,q,r) ) cycle
+       nr = nr + 1
+       IF ( p < q ) nu = nu + 1
+    end DO
+  END SUBROUTINE count_rows
+
 end SUBROUTINE setup_preom3_amplitudes
 
 
@@ -292,15 +365,15 @@ SUBROUTINE populate_preom(ndim1, ndim2, vecin)
   USE constants
   USE operator_storage
   USE mpi_check
-  
+
   IMPLICIT NONE
   INTEGER(i8), INTENT(in) :: ndim1, ndim2
   COMPLEX(dpc), INTENT(in) :: vecin(ndim1:ndim2)
-  INTEGER :: ch, ch1,ch2,ch3
-  INTEGER :: bra,ket, bra_confs,ket_confs, ket_min,ket_max
-  INTEGER :: i,j,k, b,c, iind
+  INTEGER :: ch, ch2,ch3
+  INTEGER :: bra,ket, bra_confs,ket_confs
+  INTEGER :: i,j, iind
   INTEGER(i8) :: ii
-  
+
   IF ( iam == 0 ) WRITE(6,*) "...Distributing right EOM vector..."
 
   r1_preom = 0.d0
@@ -314,7 +387,7 @@ SUBROUTINE populate_preom(ndim1, ndim2, vecin)
   end IF
   CALL mpi_allreduce(mpi_in_place,r1_preom,size(r1_preom),mpi_complex16,mpi_sum,mpi_comm_world,ierror)
   CALL check_mpi(ierror, 'populate_preom', 'allreduce')
-  
+
   DO ch = 1, channels_2b%number_confs
      IF ( number_2b(1,ch) == 0 ) cycle
      IF ( r2_preom_ind(2*ch) == 0 ) cycle
@@ -331,42 +404,34 @@ SUBROUTINE populate_preom(ndim1, ndim2, vecin)
      CALL mpi_allreduce(mpi_in_place,r2_preom(ch)%cval,size(r2_preom(ch)%cval),mpi_complex16,mpi_sum,mpi_comm_world,ierror)
      CALL check_mpi(ierror, 'populate_preom', 'allreduce')
   end DO
-  
+
   CALL r2_preom_cross_recouple
   CALL mpi_barrier(mpi_comm_world,ierror)
-  
+
   IF ( eom_approx > 0 ) then
 
+     ! unique i < j < k rows of the local channels, then the i > j copies
      ii = max(eom_ndim2, eom%my_start-1)
      DO ch3 = ch3_preom_min, ch3_preom_max
-        ch1       = ch1_preom3(ch3)
-        bra_confs = number_2b(3,ch1)
-        DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-           i       = klist_preom3(ch3)%ival2(iind,1)
-           ch2     = klist_preom3(ch3)%ival2(iind,2)
-           ket_min = mapping_preom3(ch3)%ival2(iind,1)
-           ket_max = mapping_preom3(ch3)%ival2(iind,2)
-           
+        bra_confs = number_2b(3,ch1_preom3(ch3))
+        DO iind = 1, klimit_preom3(ch3)
+           i   = klist_preom3(ch3)%ival2(iind,1)
+           ch2 = klist_preom3(ch3)%ival2(iind,2)
            r3_preom(ch3)%val1(iind)%cval = 0.d0
-           
-           DO bra = 1, bra_confs
-              b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
-              c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-              DO ket = ket_min, ket_max
-                 j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-                 k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-                 IF ( i >= j ) cycle
+           DO ket = 1, rows_preom3(ch3)%r(iind)%n
+              j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+              IF ( i > j ) cycle
+              DO bra = 1, bra_confs
                  ii = ii + 1
                  r3_preom(ch3)%val1(iind)%cval(bra,ket) = vecin(ii)
               end DO
            end DO
         end DO
      end DO
-     CALL mpi_barrier(mpi_comm_world,ierror)
      CALL expand_preom_2p3h
-     
+
   end IF
-  
+
   IF ( test == 4 ) CALL build_preom_test
 
 end SUBROUTINE populate_preom
@@ -379,17 +444,17 @@ SUBROUTINE populate_preom_vec(ndim1, ndim2, vecout)
   USE constants
   USE operator_storage
   USE mpi_check
-  
+
   IMPLICIT NONE
   INTEGER(i8), INTENT(in) :: ndim1, ndim2
   COMPLEX(dpc), INTENT(out) :: vecout(ndim1:ndim2)
-  INTEGER :: ch, ch3, ch1,ch2, i,j,k,b,c, iind
-  INTEGER :: ket_min,ket_max, bra,ket
+  INTEGER :: ch, ch3, ch2, i,j, iind
+  INTEGER :: bra,ket
   INTEGER :: bra_confs,ket_confs
   INTEGER(i8) :: ii
 
   IF ( iam == 0 ) WRITE(6,*) "...Collecting right EOM vector..."
-  
+
   CALL r2_preom_add_cross
   CALL mpi_barrier(mpi_comm_world,ierror)
   DO ch = 1, channels_2b%number_confs
@@ -398,8 +463,8 @@ SUBROUTINE populate_preom_vec(ndim1, ndim2, vecout)
      CALL mpi_allreduce(mpi_in_place,r2_preom_eqn(ch)%cval,size(r2_preom_eqn(ch)%cval),mpi_complex16,mpi_sum,mpi_comm_world,ierror)
      CALL check_mpi(ierror, 'populate_preom_vec', 'allreduce')
   end DO
-  
-  
+
+
   ! !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
   IF ( test == 4 ) then
      CALL build_r1_preom_eqn_test
@@ -408,7 +473,7 @@ SUBROUTINE populate_preom_vec(ndim1, ndim2, vecout)
   end IF
   ! !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-  
+
   vecout = 0.d0
 
   ii = 1
@@ -434,131 +499,69 @@ SUBROUTINE populate_preom_vec(ndim1, ndim2, vecout)
      end DO
   end DO
 
-  
+
   IF ( eom_approx > 0 ) then
 
      ii = max(eom_ndim2, eom%my_start-1)
      DO ch3 = ch3_preom_min, ch3_preom_max
-        ch1       = ch1_preom3(ch3)
-        bra_confs = number_2b(3,ch1)
-        DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-           i       = klist_preom3(ch3)%ival2(iind,1)
-           ch2     = klist_preom3(ch3)%ival2(iind,2)
-           ket_min = mapping_preom3(ch3)%ival2(iind,1)
-           ket_max = mapping_preom3(ch3)%ival2(iind,2)           
-           DO bra = 1, bra_confs
-              b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
-              c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-              DO ket = ket_min, ket_max
-                 j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-                 k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-                 IF ( i >= j ) cycle
+        bra_confs = number_2b(3,ch1_preom3(ch3))
+        DO iind = 1, klimit_preom3(ch3)
+           i   = klist_preom3(ch3)%ival2(iind,1)
+           ch2 = klist_preom3(ch3)%ival2(iind,2)
+           DO ket = 1, rows_preom3(ch3)%r(iind)%n
+              j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+              IF ( i > j ) cycle
+              DO bra = 1, bra_confs
                  ii = ii + 1
                  vecout(ii) = r3_preom(ch3)%val1(iind)%cval(bra,ket)
               end DO
            end DO
         end DO
      end DO
-     
+     IF ( ii /= eom%my_stop ) then
+        write(6,*) 'populate_preom_vec: rank', iam, ' R3 count', ii, ' /= my_stop', eom%my_stop
+        CALL mpi_abort(mpi_comm_world, 1, ierror)
+     end IF
+
   end IF
 
 end SUBROUTINE populate_preom_vec
 
 
 SUBROUTINE expand_preom_2p3h
+  USE parallel
   USE single_particle_orbits
   USE constants
   USE operator_storage
   USE configurations
-  USE ang_mom_functions
-  USE parallel
-  USE mpi_check
-  
+
   IMPLICIT NONE
-  INTEGER :: ch3,ch1,ch2, ket,ket1
-  INTEGER :: bra_confs,ket_confs
-  INTEGER :: ket_min,ket_max, i,j,k
-  INTEGER :: iind,jind,kind1, ch_j
-  INTEGER, allocatable :: klist_inv(:)
-  TYPE (superblock_storage) :: r3_temp
-  INTEGER :: group0
-  
-  IF ( iam == 0 ) WRITE(6,*) "...Expanding R3..."
+  INTEGER :: ch3,ch2, ket,ket1, i,j,k, iind,jind, dense
+  REAL(dp) :: phase
 
-  ALLOCATE( klist_inv(1:below_ef) )
-  
-  DO ch3 = ch3_preom_min, ch3_preom_max        
-     ch1       = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     
-     ! Build inverse k map
-     klist_inv = 0
+  DO ch3 = ch3_preom_min, ch3_preom_max
      DO iind = 1, klimit_preom3(ch3)
-        i = klist_preom3(ch3)%ival2(iind,1)
-        klist_inv(i) = iind
-     end DO
-     
-     ! Allocate r3_temp for all k_channels
-     ALLOCATE( r3_temp%val1(klimit_preom3(ch3)) )
-     DO iind = 1, klimit_preom3(ch3)
-        ch2       = klist_preom3(ch3)%ival2(iind,2)
-        ket_confs = number_2b(1,ch2)
-        ALLOCATE( r3_temp%val1(iind)%cval(bra_confs,ket_confs) )
-        r3_temp%val1(iind)%cval = 0.d0
-     end DO
-     
-     ! Fill r3_temp for local c_channels
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        ket_min = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max = mapping_preom3(ch3)%ival2(iind,2)
-        r3_temp%val1(iind)%cval(:,ket_min:ket_max) = r3_preom(ch3)%val1(iind)%cval(:,ket_min:ket_max)
-     end DO
-     
-     ! Allreduce r3_temp for all c_channels
-     group0 = group_preom3(iam+1, ch3)
-     IF ( group0 > 0 ) then
-        DO iind = 1, klimit_preom3(ch3)
-           CALL mpi_allreduce(mpi_in_place,r3_temp%val1(iind)%cval,size(r3_temp%val1(iind)%cval),&
-                mpi_complex16,mpi_sum,subcomm_preom3(group0),ierror)
-           CALL check_mpi(ierror, 'expand_preom_2p3h', 'allreduce')
-        end DO
-     end IF
-
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i         = klist_preom3(ch3)%ival2(iind,1)
-        ch2       = klist_preom3(ch3)%ival2(iind,2)
-        ket_min   = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max   = mapping_preom3(ch3)%ival2(iind,2)
-        ket_confs = number_2b(1,ch2)
-        DO ket = ket_min, ket_max
-           j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-           k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-           IF ( i <= j ) cycle ! i(jk)
-
-           jind = klist_inv(j)
-           ch_j = klist_preom3(ch3)%ival2(jind,2)
-           IF ( ch_j <= 0 ) cycle
-           IF ( i == k ) cycle
-           IF ( i > k ) then ! j(ki)
-              ket1 = hh_config_2b%ival2(k,i)
-              r3_preom(ch3)%val1(iind)%cval(:,ket) = r3_preom(ch3)%val1(iind)%cval(:,ket) &
-                   + r3_temp%val1(jind)%cval(:,ket1)
-           ELSE ! j(ik)
-              ket1 = hh_config_2b%ival2(i,k)
-              r3_preom(ch3)%val1(iind)%cval(:,ket) = r3_preom(ch3)%val1(iind)%cval(:,ket) &
-                   - r3_temp%val1(jind)%cval(:,ket1)
+        i   = klist_preom3(ch3)%ival2(iind,1)
+        ch2 = klist_preom3(ch3)%ival2(iind,2)
+        DO ket = 1, rows_preom3(ch3)%r(iind)%n
+           j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+           k = lookup_2b_configs(1,ch2)%ival2(2,rows_preom3(ch3)%r(iind)%row(ket))
+           IF ( i < j ) cycle
+           jind  = rows_preom3(ch3)%inv(j)
+           dense = hh_config_2b%ival2(i,k)
+           phase = 1.d0
+           IF ( i < k ) phase = -1.d0
+           ket1 = 0
+           IF ( jind > 0 ) ket1 = rows_preom3(ch3)%r(jind)%inv(dense)
+           IF ( ket1 == 0 ) then
+              write(6,*) 'expand_preom_2p3h: no unique row for', i, j, k
+              CALL mpi_abort(mpi_comm_world, 1, ierror)
            end IF
-
+           r3_preom(ch3)%val1(iind)%cval(:,ket) = phase * r3_preom(ch3)%val1(jind)%cval(:,ket1)
         end DO
      end DO
-     
-     DO kind1 = 1, klimit_preom3(ch3)
-        DEALLOCATE( r3_temp%val1(kind1)%cval )
-     end DO
-     DEALLOCATE( r3_temp%val1 )     
   end DO
-  DEALLOCATE( klist_inv )
-  
+
 end SUBROUTINE expand_preom_2p3h
 
 
@@ -687,9 +690,9 @@ SUBROUTINE deallocate_preom
   USE constants
   USE operator_storage
   USE mpi_check
-  
+
   IMPLICIT NONE
-  INTEGER :: ch1, ch2, ch3, kind1
+  INTEGER :: ch1, ch2
 
   CALL deallocate_hbar1b_I2
   CALL deallocate_hbar1b_I3
@@ -697,13 +700,13 @@ SUBROUTINE deallocate_preom
   CALL deallocate_hbar2b_I5pr_cross
   CALL deallocate_hbar2b_I7pr
   CALL deallocate_hbar3b_preom
-  
+
   DEALLOCATE( r1_preom_ind )
   DEALLOCATE( r1_preom )
   DEALLOCATE( r1_preom_eqn )
-  
+
   DO ch1 = 1, channels_2b%number_confs
-     IF ( number_2b(3,ch1) == 0 ) cycle
+     IF ( number_2b(1,ch1) == 0 ) cycle
      IF ( r2_preom_ind(2*ch1) == 0 ) cycle
      DEALLOCATE( r2_preom(ch1)%cval )
      DEALLOCATE( r2_preom_eqn(ch1)%cval )
@@ -731,32 +734,109 @@ SUBROUTINE deallocate_preom
   DEALLOCATE( eom%all_stops )
 
   IF ( eom_approx > 0 ) then
-     DEALLOCATE( channels_preom3%config_NxNyNz_Tz )
-     DEALLOCATE( ch1_preom3 )
-     DEALLOCATE( group_preom3 )
-     DEALLOCATE( subcomm_preom3 )
-  
-     DO ch3 = ch3_preom_min, ch3_preom_max
-        DO kind1 = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-           DEALLOCATE( r3_preom(ch3)%val1(kind1)%cval )
-        end DO
-        DEALLOCATE( r3_preom(ch3)%val1 )
-     end DO
-     DEALLOCATE( r3_preom )
-
-     DO ch3 = ch3_preom_min, ch3_preom_max
-        DEALLOCATE( klist_preom3(ch3)%ival2 )     
-     end DO
-     DEALLOCATE( klist_preom3 )
-     DEALLOCATE( klimit_preom3 )
-
-     DO ch3 = ch3_preom_min, ch3_preom_max
-        IF ( ALLOCATED(mapping_preom3(ch3)%ival2) ) then
-           DEALLOCATE( mapping_preom3(ch3)%ival2 )
-        end IF
-     end DO
-     DEALLOCATE( mapping_preom3 )
-     DEALLOCATE( klimits_preom3 )
+     DEALLOCATE( r3_preom, rows_preom3, klist_preom3, klimit_preom3 )
+     DEALLOCATE( channels_preom3%config_NxNyNz_Tz, ch1_preom3, n3_preom3 )
   end IF
-  
+
 end SUBROUTINE deallocate_preom
+
+
+! Layout check: label every unique <bc|r|ijk> by its indices, populate (with expansion), compare every
+! stored row with the antisymmetry of its label, collect back and compare with the input vector.
+SUBROUTINE check_preom3_layout
+  USE parallel
+  USE single_particle_orbits
+  USE configurations
+  USE constants
+  USE operator_storage
+  USE mpi_check
+
+  IMPLICIT NONE
+  INTEGER :: ch1,ch2,ch3, iind, bra,ket, b,c,i,j,k
+  INTEGER(i8) :: ii
+  REAL(dp) :: err(2)
+  COMPLEX(dpc), ALLOCATABLE :: vin(:), vout(:)
+
+  ALLOCATE( vin(eom%my_start:eom%my_stop), vout(eom%my_start:eom%my_stop) )
+  vin = 0.d0
+  ii = max(eom_ndim2, eom%my_start-1)
+  DO ch3 = ch3_preom_min, ch3_preom_max
+     ch1 = ch1_preom3(ch3)
+     DO iind = 1, klimit_preom3(ch3)
+        i   = klist_preom3(ch3)%ival2(iind,1)
+        ch2 = klist_preom3(ch3)%ival2(iind,2)
+        DO ket = 1, rows_preom3(ch3)%r(iind)%n
+           j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+           k = lookup_2b_configs(1,ch2)%ival2(2,rows_preom3(ch3)%r(iind)%row(ket))
+           IF ( i > j ) cycle
+           DO bra = 1, number_2b(3,ch1)
+              b = lookup_2b_configs(3,ch1)%ival2(1,bra)
+              c = lookup_2b_configs(3,ch1)%ival2(2,bra)
+              ii = ii + 1
+              vin(ii) = label(i,j,k,b,c)
+           end DO
+        end DO
+     end DO
+  end DO
+
+  CALL populate_preom(eom%my_start, eom%my_stop, vin)
+  err = 0.d0
+  DO ch3 = ch3_preom_min, ch3_preom_max
+     ch1 = ch1_preom3(ch3)
+     DO iind = 1, klimit_preom3(ch3)
+        i   = klist_preom3(ch3)%ival2(iind,1)
+        ch2 = klist_preom3(ch3)%ival2(iind,2)
+        DO ket = 1, rows_preom3(ch3)%r(iind)%n
+           j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+           k = lookup_2b_configs(1,ch2)%ival2(2,rows_preom3(ch3)%r(iind)%row(ket))
+           DO bra = 1, number_2b(3,ch1)
+              b = lookup_2b_configs(3,ch1)%ival2(1,bra)
+              c = lookup_2b_configs(3,ch1)%ival2(2,bra)
+              err(1) = max( err(1), abs(r3_preom(ch3)%val1(iind)%cval(bra,ket) - label(i,j,k,b,c)) )
+           end DO
+        end DO
+     end DO
+  end DO
+
+  ! populate_preom_vec reads the R3 (eqn) amplitudes, here still the populated ones
+  r1_preom_eqn = 0.d0
+  DO ch1 = 1, channels_2b%number_confs
+     IF ( number_2b(1,ch1) == 0 ) cycle
+     IF ( r2_preom_ind(2*ch1) == 0 ) cycle
+     r2_preom_eqn(ch1)%cval = 0.d0
+  end DO
+  DO ch2 = 1, channels_2bcross%number_confs
+     IF ( number_2bcross(2,ch2) == 0 ) cycle
+     IF ( r2_preom_ind_cross(2*ch2) == 0 ) cycle
+     r2_preom_eqn_cross(ch2)%cval = 0.d0
+  end DO
+  CALL populate_preom_vec(eom%my_start, eom%my_stop, vout)
+  IF ( eom%my_stop >= eom%my_start ) err(2) = maxval( abs(vout - vin) )
+  CALL mpi_allreduce(mpi_in_place,err,2,mpi_real8,mpi_max,mpi_comm_world,ierror)
+  CALL check_mpi(ierror, 'check_preom3_layout', 'allreduce')
+  IF ( iam == 0 ) write(6,'(A,2ES10.2)') ' PR-EOM3 layout check (antisymmetry, round trip):', err
+  DEALLOCATE( vin, vout )
+
+CONTAINS
+
+  ! antisymmetric label: sign of the permutation sorting (p,q,r) and (s,t), times an index code
+  COMPLEX(dpc) FUNCTION label(p,q,r,s,t)
+    INTEGER, INTENT(IN) :: p,q,r,s,t
+    INTEGER :: x(3), y(2), tmp, sgn, m, n
+    x = (/ p, q, r /)
+    y = (/ s, t /)
+    sgn = 1
+    DO m = 1, 2
+       DO n = 1, 3-m
+          IF ( x(n) > x(n+1) ) then
+             tmp = x(n); x(n) = x(n+1); x(n+1) = tmp; sgn = -sgn
+          end IF
+       end DO
+    end DO
+    IF ( y(1) > y(2) ) then
+       tmp = y(1); y(1) = y(2); y(2) = tmp; sgn = -sgn
+    end IF
+    label = sgn * dcmplx( x(1) + 1.d-3*x(2) + 1.d-6*x(3), y(1) + 1.d-3*y(2) )
+  END FUNCTION label
+
+end SUBROUTINE check_preom3_layout

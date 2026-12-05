@@ -192,381 +192,465 @@ end SUBROUTINE preom_1p2h
 
 
 
-! <|r|i> <-- + (1/4).<kl|v|cd>.<cd|r|ikl>
-SUBROUTINE preom_1h_2p3h
+!
+!  <|r|i>   <-- + (1/4).<bc|r|ijk>.<jk|v|bc>
+!  <b|r|ij> <-- - (1/2).P(ij).<bc|r|ikl>.<kl|v|jc> - (1/2).<cd|r|ijk>.<kb|v|cd>
+!
+SUBROUTINE preom_2p3h_down
   USE single_particle_orbits
   USE constants
   USE operator_storage
   USE configurations
   USE parallel
-  
-  IMPLICIT NONE
-  INTEGER :: ch3,ch1,ch2, i,iind,iind0
-  INTEGER :: ket_min,ket_max, bra_confs, bra,ket
-  COMPLEX(dpc) :: r3, v2b
-  COMPLEX(dpc), allocatable :: temp_mtx(:)
-  
-  IF ( iam == 0 ) WRITE(6,*) "...Computing R1 <- R3..."
+  USE mpi_check
 
-  ! <|r|i> <-- + (1/4).<kl|v|cd>.<cd|r|ikl>
-  ALLOCATE( temp_mtx(2) )
-  temp_mtx = 0.d0
+  IMPLICIT NONE
+  INTEGER :: ch3, ch1,ch2,chr, iind, nrow, bra_confs
+  INTEGER :: ket0,hp0, bra,ket, m, n, n1, n2, r1ind, max_nrow,max_bra,max_hp
+  INTEGER :: b,c, i,j,k
+  REAL(dp) :: phase
+  COMPLEX(dpc) :: s, s0, r1_loc(2)
+  INTEGER, ALLOCATABLE :: hlist(:), t_hp(:), t_bra(:), t_ch(:), t_m(:), t_ket(:)
+  REAL(dp), ALLOCATABLE :: t_sgn(:)
+  ! dpc workspaces, allocated once per rank
+  COMPLEX(dpc), ALLOCATABLE :: vcol(:,:), out1(:), out2(:,:)
+
+  IF ( iam == 0 ) WRITE(6,*) "...Computing R1,R2 <- R3..."
+
+  ! largest block on this rank
+  max_nrow = 1
+  max_bra  = 1
+  max_hp   = 1
+  DO ch3 = ch3_preom_min, ch3_preom_max
+     max_bra = max(max_bra, number_2b(3,ch1_preom3(ch3)))
+     DO iind = 1, klimit_preom3(ch3)
+        max_nrow = max(max_nrow, rows_preom3(ch3)%r(iind)%n)
+        max_hp   = max(max_hp, number_2b(2,klist_preom3(ch3)%ival2(iind,2)))
+     END DO
+  END DO
+  ALLOCATE( hlist(2), vcol(max_bra,2), out2(max_nrow,2), out1(2*max_hp) )
+  ALLOCATE( t_hp(2*max_hp), t_bra(2*max_hp), t_ch(2*max_hp), t_m(2*max_hp), t_ket(2*max_hp), t_sgn(2*max_hp) )
+  r1_loc = 0.d0
+
+  !
+  ! Each R3 block (ch3,iind) feeds all three terms; the 1/2 and 1/4 are the unique (bc) configs
+  ! and (kl) rows of the block:
+  !   term 0:  <|r|i>   <-- + <bc|r|ijk>.<jk|v|bc>, i = target
+  !   term 1:  <b|r|ij> <-- - P(ij).<bc|r|ikl>.<kl|v|jc>
+  !   term 2:  <b|r|ij> <-- - <cd|r|kij>.<kb|v|cd>, k = i
+  ! Terms 0 and 2 are block x (one or two vectors). Term 1 needs, for each hp ket (j,c) of the
+  ! row channel, the one or two configs (bc) with b a target of <b|r|ij>. All three are done in
+  ! one sweep over the block's rows.
+  !
   DO ch3 = ch3_preom_min, ch3_preom_max
      ch1       = ch1_preom3(ch3)
      bra_confs = number_2b(3,ch1)
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i       = klist_preom3(ch3)%ival2(iind,1)
-        ch2     = klist_preom3(ch3)%ival2(iind,2)
-        IF ( ch1 /= ch2 ) cycle
-        IF ( i == r1_preom_ind(1) ) then
-           iind0 = 1
-        ELSE IF ( i == r1_preom_ind(2) ) then
-           iind0 = 2
-        ELSE
-           cycle
+
+     DO iind = 1, klimit_preom3(ch3)
+        nrow = rows_preom3(ch3)%r(iind)%n
+        IF ( nrow == 0 ) cycle
+        i   = klist_preom3(ch3)%ival2(iind,1)
+        ch2 = klist_preom3(ch3)%ival2(iind,2)
+        k   = i
+
+        ! term 0: i is a target hole
+        r1ind = 0
+        IF ( ch1 == ch2 ) then
+           IF ( i == r1_preom_ind(1) ) r1ind = 1
+           IF ( i == r1_preom_ind(2) ) r1ind = 2
         end IF
-        ket_min = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max = mapping_preom3(ch3)%ival2(iind,2)
+        ! term 2: targets b of the row channel with (k,b) in ch1
+        n2 = 0
+        IF ( r2_preom_ind(2*ch2) /= 0 ) then
+           DO m = 1, 2
+              b = r2_preom_ind(2*(ch2-1)+m)
+              IF ( hp_channel_2b%ival2(k,b) /= ch1 ) cycle
+              n2 = n2 + 1
+              hlist(n2) = m
+           END DO
+        end IF
+        ! term 2 vectors: vcol(:,m) = <kb|v|cd> = <cd|v|kb>*  over the block's configs (cd)
+        DO m = 1, n2
+           hp0 = hp_config_2b%ival2(k, r2_preom_ind(2*(ch2-1)+hlist(m)))
+           vcol(1:bra_confs,m) = conjg( v2b_pphp(ch1)%cval(:,hp0) )
+        END DO
+        ! term 1: hp kets (j,c) of the row channel -> config (bc), <b|r|ij> slot and sign
+        n1 = 0
+        DO hp0 = 1, number_2b(2,ch2)
+           j = lookup_2b_configs(2,ch2)%ival2(1,hp0)
+           c = lookup_2b_configs(2,ch2)%ival2(2,hp0)
+           IF ( j == i ) cycle
+           chr = hh_channel_2b%ival2(i,j)
+           IF ( chr == 0 ) cycle
+           IF ( r2_preom_ind(2*chr) == 0 ) cycle
+           DO m = 1, 2
+              b = r2_preom_ind(2*(chr-1)+m)
+              IF ( b == c ) cycle
+              IF ( pp_channel_2b%ival2(b,c) /= ch1 ) cycle
+              phase = 1
+              IF ( c < b ) phase = -phase
+              IF ( j < i ) phase = -phase
+              n1 = n1 + 1
+              t_hp(n1)  = hp0
+              t_bra(n1) = pp_config_2b%ival2(b,c)
+              t_ch(n1)  = chr
+              t_m(n1)   = m
+              t_ket(n1) = hh_config_2b%ival2(i,j)
+              t_sgn(n1) = phase
+           END DO
+        END DO
 
-        DO bra = 1, bra_confs
-           DO ket = ket_min, ket_max
-              r3  = r3_preom(ch3)%val1(iind)%cval(bra,ket)
-              v2b = v2b_pphh(ch1)%cval(bra,ket)
-              temp_mtx(iind0) = temp_mtx(iind0) + conjg(v2b)*r3
-           end DO
-        end DO
-     end DO
-  end DO
+        ! one sweep over the block, row by row; threaded only for large blocks
+        s0   = 0.d0
+        out1 = 0.d0
+        !$omp parallel do if( int(nrow,8)*bra_confs > 100000_8 ) default(shared) &
+        !$omp private(ket, ket0, m, n, bra, s) reduction(+:out1,s0) schedule(static)
+        DO ket = 1, nrow
+           ket0 = rows_preom3(ch3)%r(iind)%row(ket)
+           ! term 0: s0 += <bc|r|ijk> * <bc|v|jk>*
+           IF ( r1ind > 0 ) then
+              DO bra = 1, bra_confs
+                 s0 = s0 + r3_preom(ch3)%val1(iind)%cval(bra,ket) * conjg( v2b_pphh(ch1)%cval(bra,ket0) )
+              END DO
+           end IF
+           ! term 2: out2(ket,m) = <cd|r|kij> * vcol(cd,m)
+           DO m = 1, n2
+              s = 0.d0
+              DO bra = 1, bra_confs
+                 s = s + r3_preom(ch3)%val1(iind)%cval(bra,ket) * vcol(bra,m)
+              END DO
+              out2(ket,m) = s
+           END DO
+           ! term 1: out1(n) += <bc|r|ikl> * <jc|v|kl>*
+           DO n = 1, n1
+              out1(n) = out1(n) + r3_preom(ch3)%val1(iind)%cval(t_bra(n),ket) * &
+                   conjg( v2b_hphh(ch2)%cval(t_hp(n),ket0) )
+           END DO
+        END DO
+        !$omp end parallel do
 
-  CALL mpi_allreduce(mpi_in_place,temp_mtx,size(temp_mtx),mpi_complex16,mpi_sum,mpi_comm_world,ierror)
-  r1_preom_eqn(:) = r1_preom_eqn(:) + temp_mtx(:)
-  DEALLOCATE( temp_mtx )
-  
-end SUBROUTINE preom_1h_2p3h
+        ! scatter term 0 -> <|r|i>
+        IF ( r1ind > 0 ) r1_loc(r1ind) = r1_loc(r1ind) + s0
+        ! scatter term 2 -> <b|r|ij> in the row channel
+        DO m = 1, n2
+           DO ket = 1, nrow
+              ket0 = rows_preom3(ch3)%r(iind)%row(ket)
+              r2_preom_eqn(ch2)%cval(hlist(m),ket0) = r2_preom_eqn(ch2)%cval(hlist(m),ket0) - out2(ket,m)
+           END DO
+        END DO
+        ! scatter term 1 -> <b|r|ij> in the ij channel
+        DO n = 1, n1
+           r2_preom_eqn(t_ch(n))%cval(t_m(n),t_ket(n)) = r2_preom_eqn(t_ch(n))%cval(t_m(n),t_ket(n)) &
+                - t_sgn(n) * out1(n)
+        END DO
+     END DO
+  END DO
 
-! <b|r|ij> < -- - (1/2).P(ij).<kl|v|jc>.<bc|r|ikl> - (1/2).<kb|v|cd>.<cd|r|ijk>
-SUBROUTINE preom_1p2h_2p3h
-  USE single_particle_orbits
-  USE constants
-  USE operator_storage
-  USE configurations
-  USE parallel
-  
-  IMPLICIT NONE
-  INTEGER :: ch3, ch1,ch2, ch
-  INTEGER :: bra_confs, ket_min,ket_max
-  INTEGER :: bra,ket, bra0,ket0
-  INTEGER :: iind,i, kind1,k, j,b,c
-  INTEGER :: dim1,dim2,dim3
-  REAL(dp) :: phase, phase0
-  COMPLEX(dpc), allocatable :: temp_mtx(:,:)
-  
-  IF ( iam == 0 ) WRITE(6,*) "...Computing R2 <- R3..."
+  DEALLOCATE( hlist, vcol, out1, out2, t_hp, t_bra, t_ch, t_m, t_ket, t_sgn )
 
-  ! <b|r|ij> <-- - (1/2).P(ij).<kl|v|jc>.<bc|r|ikl>
-  DO ch3 = ch3_preom_min, ch3_preom_max
-     ch1       = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i       = klist_preom3(ch3)%ival2(iind,1)
-        ch2     = klist_preom3(ch3)%ival2(iind,2)
-        ket_min = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max = mapping_preom3(ch3)%ival2(iind,2)
+  CALL mpi_allreduce(mpi_in_place,r1_loc,2,mpi_complex16,mpi_sum,mpi_comm_world,ierror)
+  CALL check_mpi(ierror, 'preom_2p3h_down', 'allreduce')
+  r1_preom_eqn = r1_preom_eqn + r1_loc
+  ! Allreduce r2_preom_eqn in "populate_preom_vec"
 
-        ! <bc|r|(i)kl>.<kl|v|jc>
-        dim1 = bra_confs
-        dim2 = number_2b(2,ch2)
-        dim3 = ket_max-ket_min+1
-        IF ( dim2 == 0 ) cycle
-        ALLOCATE ( temp_mtx(dim1,dim2) )
-        temp_mtx = dcmplx(0.d0,0.d0)
-        CALL ZGEMM ( 'n', 't', dim1, dim2, dim3, dcmplx(1.d0,0.d0), r3_preom(ch3)%val1(iind)%cval(:,ket_min:ket_max), dim1, &
-             conjg(v2b_hphh(ch2)%cval(:,ket_min:ket_max)), dim2, dcmplx(1.d0,0.d0), temp_mtx, dim1 )
-        
-        DO ket0 = 1, dim2
-           j    = lookup_2b_configs(2,ch2)%ival2(1,ket0)
-           c    = lookup_2b_configs(2,ch2)%ival2(2,ket0)
+end SUBROUTINE preom_2p3h_down
 
-           ch = hh_channel_2b%ival2(i,j)
-           IF ( ch == 0 ) cycle
-           IF ( number_2b(1,ch) == 0 ) cycle
-           IF ( r2_preom_ind(2*ch) == 0 ) cycle
-           phase = 1
-           ket = hh_config_2b%ival2(i,j)
-           IF ( j < i ) phase = -phase ! P(ij)
-           
-           DO bra = 1, 2
-              b   = r2_preom_ind(2*(ch-1)+bra)
-              IF ( ch1 /= pp_channel_2b%ival2(b,c) ) cycle
-              phase0 = 1
-              bra0 = pp_config_2b%ival2(b,c)
-              IF ( c < b ) phase0 = -phase0
-              r2_preom_eqn(ch)%cval(bra,ket) = r2_preom_eqn(ch)%cval(bra,ket) - phase * phase0 * temp_mtx(bra0,ket0)
-           end DO
-        end DO
-        DEALLOCATE( temp_mtx )
-     end DO
-  end DO
 
-  ! <b|r|ij> <-- - (1/2).<kb|v|cd>.<cd|r|ijk>
-  !              - (1/2).<kb|v|cd>.<cd|r|kij>
-  DO ch3 = ch3_preom_min, ch3_preom_max
-     ch1       = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     DO kind1 = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        k       = klist_preom3(ch3)%ival2(kind1,1)
-        ch2     = klist_preom3(ch3)%ival2(kind1,2)
-        ket_min = mapping_preom3(ch3)%ival2(kind1,1)
-        ket_max = mapping_preom3(ch3)%ival2(kind1,2)
-        IF ( number_2b(1,ch2) == 0 ) cycle
-        IF ( r2_preom_ind(2*ch2) == 0 ) cycle
-        
-        ! <kb|v|cd>.<cd|r|(k)ij>
-        dim1 = number_2b(2,ch1)
-        dim2 = ket_max-ket_min+1
-        dim3 = bra_confs
-        IF ( dim1 == 0 ) cycle
-        ALLOCATE( temp_mtx(dim1,ket_min:ket_max) )
-        temp_mtx = dcmplx(0.d0,0.d0)
-        CALL ZGEMM ( 't', 'n', dim1, dim2, dim3, dcmplx(1.d0,0.d0), conjg(v2b_pphp(ch1)%cval), dim3, &
-             r3_preom(ch3)%val1(kind1)%cval(:,ket_min:ket_max), dim3, dcmplx(1.d0,0.d0), temp_mtx, dim1 )
-
-        DO bra = 1, 2
-           b   = r2_preom_ind(2*(ch2-1)+bra)
-           IF ( ch1 /= hp_channel_2b%ival2(k,b) ) cycle
-           bra0 = hp_config_2b%ival2(k,b)
-           r2_preom_eqn(ch2)%cval(bra,ket_min:ket_max) = r2_preom_eqn(ch2)%cval(bra,ket_min:ket_max) &
-                - temp_mtx(bra0,ket_min:ket_max)
-        end DO
-        DEALLOCATE( temp_mtx )
-     end DO
-  end DO
-  
-end SUBROUTINE preom_1p2h_2p3h
-
-! <bc|r|ijk> < -- E(bc_ijk).<bc|r|ijk> - P(bc|i/jk).<lc|v|jk>.<b|r|il> - P(i/jk).<bc|v|id>.<d|r|jk>
+!
+!  <bc|r|ijk> <-- - P(i/jk|bc).<b|r|il>.<lc|v|jk> - P(i/jk).<d|r|jk>.<bc|v|id>
+!                 + P(i/jk|bc).<b|I1|id>.<dc|t|jk> - P(i/jk).<m|I2|jk>.<bc|t|mi>
+!  <b|I1|id> = - <|r|l>.<lb|v|id>,  <m|I2|ij> = - <|r|l>.<lm|v|ij>
+!
 SUBROUTINE preom_2p3h
   USE single_particle_orbits
   USE constants
   USE operator_storage
   USE configurations
   USE parallel
-  
+
   IMPLICIT NONE
-  INTEGER :: ch3, ch1,ch2, bra,ket
-  INTEGER :: bra_confs, ket_min,ket_max
-  INTEGER :: iind, i,j,k,b,c
-  INTEGER :: ch_jk,ch_ik,ch_ji, ket_jk,ket_ik,ket_ji
-  INTEGER :: phase_jk, phase_ik, phase_ji
-  COMPLEX(dpc) :: denom, r3
-  
-  IF ( iam == 0 ) WRITE(6,*) "...Computing R3..."
+  INTEGER :: ch3,ch1,ch2,ch, chx, iind, bra,ket, bra_confs, nch, side
+  INTEGER :: i,j,k, b,d,l,m, lind, iq
+  COMPLEX(dpc), ALLOCATABLE :: acc(:)
+  TYPE(index_list), ALLOCATABLE :: b_pr(:), m_pr(:)
+  TYPE(block_storage), ALLOCATABLE :: i1_pr(:), i2_pr(:)
 
-  ! <bc|r|ijk> <-- E(bc_ijk).<bc|r|ijk>
-  DO ch3 = ch3_preom_min, ch3_preom_max
-     ch1       = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i       = klist_preom3(ch3)%ival2(iind,1)
-        ch2     = klist_preom3(ch3)%ival2(iind,2)
-        ket_min = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max = mapping_preom3(ch3)%ival2(iind,2)
-        DO bra = 1, bra_confs
-           b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
-           c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-           DO ket = ket_min, ket_max
-              j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-              k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-              
-              r3 = r3_preom(ch3)%val1(iind)%cval(bra,ket)
-              r3_preom(ch3)%val1(iind)%cval(bra,ket) = 0.d0
-              denom = ( hbar1b_I2(b,b) + hbar1b_I2(c,c) &
-                   - hbar1b_I3(i,i) - hbar1b_I3(j,j) - hbar1b_I3(k,k) )
-              r3_preom(ch3)%val1(iind)%cval(bra,ket) = r3 * denom
+  IF ( iam == 0 ) WRITE(6,*) "...Computing Right-2p3h amplitudes..."
+
+  nch = channels_2b%number_confs
+  ALLOCATE( b_pr(nch), m_pr(nch), i1_pr(nch), i2_pr(nch) )
+
+  ! partners of the target holes l per 2b channel: b with (l,b) hp, m with (l,m) hh
+  DO ch = 1, nch
+     DO ket = 1, number_2b(2,ch)
+        l = lookup_2b_configs(2,ch)%ival2(1,ket)
+        IF ( l /= r1_preom_ind(1) .and. l /= r1_preom_ind(2) ) cycle
+        CALL add_partner(b_pr(ch), lookup_2b_configs(2,ch)%ival2(2,ket))
+     end DO
+     DO ket = 1, number_2b(1,ch)
+        DO side = 1, 2
+           l = lookup_2b_configs(1,ch)%ival2(side,ket)
+           IF ( l /= r1_preom_ind(1) .and. l /= r1_preom_ind(2) ) cycle
+           CALL add_partner(m_pr(ch), lookup_2b_configs(1,ch)%ival2(3-side,ket))
+        end DO
+     end DO
+  end DO
+
+  ! <b|I1|id> <-- - <|r|l>.<lb|v|id>, from V2(hphp) = <l-d|v|i-b>
+  DO ch = 1, nch
+     IF ( b_pr(ch)%n == 0 ) cycle
+     ALLOCATE( i1_pr(ch)%cval(number_2b(2,ch), b_pr(ch)%n) )
+     i1_pr(ch)%cval = 0.d0
+     DO bra = 1, number_2b(2,ch)
+        i = lookup_2b_configs(2,ch)%ival2(1,bra)
+        d = lookup_2b_configs(2,ch)%ival2(2,bra)
+        DO iq = 1, b_pr(ch)%n
+           b = b_pr(ch)%idx(iq)
+           DO lind = 1, 2
+              l = r1_preom_ind(lind)
+              IF ( hp_channel_2b%ival2(l,b) /= ch ) cycle
+              chx = hp_channel_2bcross%ival2(l,d)
+              IF ( chx == 0 ) cycle
+              IF ( chx /= hp_channel_2bcross%ival2(i,b) ) cycle
+              i1_pr(ch)%cval(bra,iq) = i1_pr(ch)%cval(bra,iq) - r1_preom(lind) * &
+                   v2b_hphp_cross(chx)%cval(hp_config_2bcross%ival2(l,d), hp_config_2bcross%ival2(i,b))
            end DO
         end DO
      end DO
   end DO
 
-  ! <bc|r|ijk> <-- - P(bc|i/jk).<lc|v|jk>.<b|r|il>
-  DO ch3 = ch3_preom_min, ch3_preom_max
-     ch1       = ch1_preom3(ch3)
-     bra_confs = number_2b(3,ch1)
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i       = klist_preom3(ch3)%ival2(iind,1)
-        ch2     = klist_preom3(ch3)%ival2(iind,2)
-        ket_min = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max = mapping_preom3(ch3)%ival2(iind,2)
-
-        DO bra = 1, bra_confs
-           b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
-           c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-
-           ! <bc|r|ijk> <-- - P(bc).<lc|v|jk>.<b|r|il>
-           DO ket = ket_min, ket_max
-              j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-              k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-              IF ( j == i .or. k == i ) cycle
-              phase_jk = 1
-              ket_jk = ket
-              ch_jk = ch2
-              
-              CALL r3_diag3(ch3, iind, bra,ket, ch_jk,ket_jk,phase_jk, i,b,c, 1)
-              CALL r3_diag3(ch3, iind, bra,ket, ch_jk,ket_jk,phase_jk, i,c,b, 2)
-           end DO
-
-           ! <bc|r|ijk> <-- + P(bc).<lc|v|ik>.<b|r|jl>
-           DO ket = ket_min, ket_max
-              j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-              k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-              IF ( j == i .or. k == i ) cycle
-
-              ch_ik = hh_channel_2b%ival2(i,k)
-              IF ( ch_ik == 0 ) cycle
-              phase_ik = -1
-              ket_ik = hh_config_2b%ival2(i,k)
-              IF ( k < i ) phase_ik = -phase_ik
-              
-              CALL r3_diag3(ch3, iind, bra,ket, ch_ik,ket_ik,phase_ik, j,b,c, 1)
-              CALL r3_diag3(ch3, iind, bra,ket, ch_ik,ket_ik,phase_ik, j,c,b, 2)
-           end DO
-
-           ! <bc|r|ijk> <-- - P(bc).<lc|v|ji>.<b|r|kl>
-           DO ket = ket_min, ket_max
-              j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-              k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-              IF ( j == i .or. k == i ) cycle
-
-              ch_ji = hh_channel_2b%ival2(j,i)
-              IF ( ch_ji == 0 ) cycle
-              phase_ji = -1
-              ket_ji = hh_config_2b%ival2(j,i)
-              IF ( i < j ) phase_ji = -phase_ji
-
-              CALL r3_diag3(ch3, iind, bra,ket, ch_ji,ket_ji,phase_ji, k,b,c, 1)
-              CALL r3_diag3(ch3, iind, bra,ket, ch_ji,ket_ji,phase_ji, k,c,b, 2)
-           end DO
-           
+  ! <m|I2|ij> <-- - <|r|l>.<lm|v|ij>
+  DO ch = 1, nch
+     IF ( m_pr(ch)%n == 0 ) cycle
+     ALLOCATE( i2_pr(ch)%cval(number_2b(1,ch), m_pr(ch)%n) )
+     i2_pr(ch)%cval = 0.d0
+     DO iq = 1, m_pr(ch)%n
+        m = m_pr(ch)%idx(iq)
+        DO lind = 1, 2
+           l = r1_preom_ind(lind)
+           IF ( l == m ) cycle
+           IF ( hh_channel_2b%ival2(l,m) /= ch ) cycle
+           i2_pr(ch)%cval(:,iq) = i2_pr(ch)%cval(:,iq) - sign(1, m - l) * r1_preom(lind) * &
+                v2b_hhhh(ch)%cval(hh_config_2b%ival2(l,m),:)
         end DO
      end DO
   end DO
 
-  ! <bc|r|ijk> <-- - P(i/jk).<bc|v|id>.<d|r|jk>
   DO ch3 = ch3_preom_min, ch3_preom_max
      ch1       = ch1_preom3(ch3)
      bra_confs = number_2b(3,ch1)
-     DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
-        i       = klist_preom3(ch3)%ival2(iind,1)
-        ch2     = klist_preom3(ch3)%ival2(iind,2)
-        ket_min = mapping_preom3(ch3)%ival2(iind,1)
-        ket_max = mapping_preom3(ch3)%ival2(iind,2)
 
-        ! <bc|r|ijk> <-- - <bc|v|id>.<d|r|jk>
-        DO ket = ket_min, ket_max
-           j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-           k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-           IF ( j == i .or. k == i ) cycle
-           phase_jk = 1
-           ket_jk = ket
-           ch_jk = ch2
-           
-           CALL r3_diag4(ch3,ch1, iind, ket, ch_jk,ket_jk,phase_jk, i)
+     DO iind = 1, klimit_preom3(ch3)
+        i   = klist_preom3(ch3)%ival2(iind,1)
+        ch2 = klist_preom3(ch3)%ival2(iind,2)
+
+        !$omp parallel default(shared) private(ket,j,k, acc)
+        ALLOCATE( acc(bra_confs) )
+        !$omp do schedule(dynamic)
+        DO ket = 1, rows_preom3(ch3)%r(iind)%n
+           j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+           k = lookup_2b_configs(1,ch2)%ival2(2,rows_preom3(ch3)%r(iind)%row(ket))
+           IF ( i > j ) cycle
+           acc = 0.d0
+           ! <bc|r|ijk> <-- -P(bc).<b|r|il>.<lc|v|jk> - <d|r|jk>.<bc|v|id> + P(bc).<b|I1|id>.<dc|t|jk> - <m|I2|jk>.<bc|t|mi>
+           CALL r3_diag1(i,j,k, 1, acc)
+           CALL r3_diag2(i,j,k, 1, acc)
+           CALL r3_diag3(i,j,k, 1, acc)
+           CALL r3_diag4(i,j,k, 1, acc)
+           ! <bc|r|ijk> <-- +P(bc).<b|r|jl>.<lc|v|ik> + <d|r|ik>.<bc|v|jd> - P(bc).<b|I1|jd>.<dc|t|ik> + <m|I2|ik>.<bc|t|mj>
+           CALL r3_diag1(j,i,k, -1, acc)
+           CALL r3_diag2(j,i,k, -1, acc)
+           CALL r3_diag3(j,i,k, -1, acc)
+           CALL r3_diag4(j,i,k, -1, acc)
+           ! <bc|r|ijk> <-- -P(bc).<b|r|kl>.<lc|v|ij> - <d|r|ij>.<bc|v|kd> + P(bc).<b|I1|kd>.<dc|t|ij> - <m|I2|ij>.<bc|t|mk>
+           CALL r3_diag1(k,i,j, 1, acc)
+           CALL r3_diag2(k,i,j, 1, acc)
+           CALL r3_diag3(k,i,j, 1, acc)
+           CALL r3_diag4(k,i,j, 1, acc)
+           r3_preom(ch3)%val1(iind)%cval(:,ket) = r3_preom(ch3)%val1(iind)%cval(:,ket) + acc
         end DO
-
-        ! <bc|r|ijk> <-- + <bc|v|jd>.<d|r|ik>
-        DO ket = ket_min, ket_max
-           j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-           k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-           IF ( j == i .or. k == i ) cycle
-
-           ch_ik = hh_channel_2b%ival2(i,k)
-           IF ( ch_ik == 0 ) cycle
-           phase_ik = -1
-           ket_ik = hh_config_2b%ival2(i,k)
-           IF ( k < i ) phase_ik = -phase_ik
-           
-           CALL r3_diag4(ch3,ch1, iind, ket, ch_ik,ket_ik,phase_ik, j)
-        end DO
-
-        ! <bc|r|ijk> <-- + <bc|v|kd>.<d|r|ji>
-        DO ket = ket_min, ket_max
-           j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
-           k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-           IF ( j == i .or. k == i ) cycle
-
-           ch_ji = hh_channel_2b%ival2(j,i)
-           IF ( ch_ji == 0 ) cycle
-           phase_ji = -1
-           ket_ji = hh_config_2b%ival2(j,i)
-           IF ( i < j ) phase_ji = -phase_ji
-
-           CALL r3_diag4(ch3,ch1, iind, ket, ch_ji,ket_ji,phase_ji, k)
-        end DO
-
+        !$omp end do
+        DEALLOCATE( acc )
+        !$omp end parallel
      end DO
   end DO
-  
+
+  DO ch = 1, nch
+     IF ( allocated(i1_pr(ch)%cval) ) DEALLOCATE( i1_pr(ch)%cval )
+     IF ( allocated(i2_pr(ch)%cval) ) DEALLOCATE( i2_pr(ch)%cval )
+  end DO
+  DEALLOCATE( b_pr, m_pr, i1_pr, i2_pr )
+
+  ! the i > j copies are only read by the dense test
+  IF ( test == 4 ) CALL expand_preom_2p3h
+
+CONTAINS
+
+  !
+  ! R3 diagram 1: <bc|r|xyz> <-- -P(bc).<b|r|xl>.<lc|v|yz>, y < z
+  ! Loops over the hp kets (l,c) of the yz channel, contracts V2(hphh) with R2.
+  !
+  SUBROUTINE r3_diag1(x,y,z, phase1, acc)
+    INTEGER, INTENT(IN) :: x,y,z, phase1
+    COMPLEX(dpc), INTENT(INOUT) :: acc(:)
+    INTEGER :: ch_yz,ch_xl, ket_yz,ket_xl, bra,hp0, bind, b,c,l
+    COMPLEX(dpc) :: factor
+
+    ch_yz  = hh_channel_2b%ival2(y,z)
+    ket_yz = hh_config_2b%ival2(y,z)
+    DO hp0 = 1, number_2b(2,ch_yz)
+       l = lookup_2b_configs(2,ch_yz)%ival2(1,hp0)
+       c = lookup_2b_configs(2,ch_yz)%ival2(2,hp0)
+       IF ( l == x ) cycle
+       ch_xl = hh_channel_2b%ival2(x,l)
+       IF ( ch_xl == 0 ) cycle
+       IF ( r2_preom_ind(2*ch_xl) == 0 ) cycle
+       ket_xl = hh_config_2b%ival2(x,l)
+       factor = -phase1 * sign(1, l - x) * v2b_hphh(ch_yz)%cval(hp0,ket_yz)
+       DO bind = 1, 2
+          b = r2_preom_ind(2*(ch_xl-1)+bind)
+          IF ( b == c ) cycle
+          IF ( pp_channel_2b%ival2(b,c) /= ch1 ) cycle
+          bra = pp_config_2b%ival2(b,c)
+          acc(bra) = acc(bra) + sign(1, c - b) * factor * r2_preom(ch_xl)%cval(bind,ket_xl)
+       end DO
+    end DO
+
+  end SUBROUTINE r3_diag1
+
+  !
+  ! R3 diagram 2: <bc|r|xyz> <-- -<d|r|yz>.<bc|v|xd>, y < z
+  ! Loops over the two particles d of the yz channel, contracts V2(pphp) with R2.
+  !
+  SUBROUTINE r3_diag2(x,y,z, phase1, acc)
+    INTEGER, INTENT(IN) :: x,y,z, phase1
+    COMPLEX(dpc), INTENT(INOUT) :: acc(:)
+    INTEGER :: ch_yz, ket_yz, hp0, dind, d
+    COMPLEX(dpc) :: factor
+
+    ch_yz  = hh_channel_2b%ival2(y,z)
+    IF ( r2_preom_ind(2*ch_yz) == 0 ) return
+    ket_yz = hh_config_2b%ival2(y,z)
+    DO dind = 1, 2
+       d = r2_preom_ind(2*(ch_yz-1)+dind)
+       IF ( hp_channel_2b%ival2(x,d) /= ch1 ) cycle
+       hp0    = hp_config_2b%ival2(x,d)
+       factor = -phase1 * r2_preom(ch_yz)%cval(dind,ket_yz)
+       acc(:) = acc(:) + factor * v2b_pphp(ch1)%cval(:,hp0)
+    end DO
+
+  end SUBROUTINE r3_diag2
+
+  !
+  ! R3 diagram 3: <bc|r|xyz> <-- +P(bc).<b|I1|xd>.<dc|t|yz>, y < z
+  ! Loops over the pp bras (d,c) of the yz channel, contracts I1 with T2.
+  !
+  SUBROUTINE r3_diag3(x,y,z, phase1, acc)
+    INTEGER, INTENT(IN) :: x,y,z, phase1
+    COMPLEX(dpc), INTENT(INOUT) :: acc(:)
+    INTEGER :: ch_yz,ch_xd, ket_yz, bra,bra0,hp0, side, ib, b,c,d
+    COMPLEX(dpc) :: factor
+
+    ch_yz  = hh_channel_2b%ival2(y,z)
+    ket_yz = hh_config_2b%ival2(y,z)
+    DO bra0 = 1, number_2b(3,ch_yz)
+       ! <dc|t|yz> from the stored <p1 p2|t|yz>, d on either side
+       DO side = 1, 2
+          d = lookup_2b_configs(3,ch_yz)%ival2(side,bra0)
+          c = lookup_2b_configs(3,ch_yz)%ival2(3-side,bra0)
+          ch_xd = hp_channel_2b%ival2(x,d)
+          IF ( ch_xd == 0 ) cycle
+          IF ( b_pr(ch_xd)%n == 0 ) cycle
+          hp0    = hp_config_2b%ival2(x,d)
+          factor = phase1 * (3 - 2*side) * t2_ccm(ch_yz)%cval(bra0,ket_yz)
+          DO ib = 1, b_pr(ch_xd)%n
+             b = b_pr(ch_xd)%idx(ib)
+             IF ( b == c ) cycle
+             IF ( pp_channel_2b%ival2(b,c) /= ch1 ) cycle
+             bra = pp_config_2b%ival2(b,c)
+             acc(bra) = acc(bra) + sign(1, c - b) * factor * i1_pr(ch_xd)%cval(hp0,ib)
+          end DO
+       end DO
+    end DO
+
+  end SUBROUTINE r3_diag3
+
+  !
+  ! R3 diagram 4: <bc|r|xyz> <-- -<m|I2|yz>.<bc|t|mx>, y < z
+  ! Loops over the partners m of the yz channel, contracts I2 with T2.
+  !
+  SUBROUTINE r3_diag4(x,y,z, phase1, acc)
+    INTEGER, INTENT(IN) :: x,y,z, phase1
+    COMPLEX(dpc), INTENT(INOUT) :: acc(:)
+    INTEGER :: ch_yz, ket_yz, ket0, im, m
+    COMPLEX(dpc) :: factor
+
+    ch_yz  = hh_channel_2b%ival2(y,z)
+    IF ( m_pr(ch_yz)%n == 0 ) return
+    ket_yz = hh_config_2b%ival2(y,z)
+    DO im = 1, m_pr(ch_yz)%n
+       m = m_pr(ch_yz)%idx(im)
+       IF ( m == x ) cycle
+       IF ( hh_channel_2b%ival2(m,x) /= ch1 ) cycle
+       ket0   = hh_config_2b%ival2(m,x)
+       factor = -phase1 * sign(1, x - m) * i2_pr(ch_yz)%cval(ket_yz,im)
+       acc(:) = acc(:) + factor * t2_ccm(ch1)%cval(:,ket0)
+    end DO
+
+  end SUBROUTINE r3_diag4
+
+  SUBROUTINE add_partner(list, q)
+    TYPE(index_list), INTENT(INOUT) :: list
+    INTEGER, INTENT(IN) :: q
+    INTEGER, ALLOCATABLE :: tmp(:)
+
+    IF ( list%n > 0 ) then
+       IF ( any(list%idx(1:list%n) == q) ) return
+    end IF
+    ALLOCATE( tmp(list%n+1) )
+    IF ( list%n > 0 ) tmp(1:list%n) = list%idx(1:list%n)
+    tmp(list%n+1) = q
+    CALL move_alloc(tmp, list%idx)
+    list%n = list%n + 1
+
+  end SUBROUTINE add_partner
+
 end SUBROUTINE preom_2p3h
 
-! <bra|r|(i1)ket> <-- -<lp2|v|ket>.<p1|r|i1l>
-SUBROUTINE r3_diag3(ch3, iind, bra,ket, ch2,ket2,phase2, i1,p1,p2, bc_as)
+
+! <bc|r|ijk> <-- E(bc_ijk).<bc|r|ijk>, E = I2(b)+I2(c)-I3(i)-I3(j)-I3(k), on every stored row
+SUBROUTINE preom_2p3h_diag
   USE single_particle_orbits
-  USE configurations
   USE constants
   USE operator_storage
-  
-  IMPLICIT NONE
-  INTEGER, INTENT(IN) :: ch3, iind, bra,ket, ch2,ket2, i1,p1,p2, bc_as, phase2
-  INTEGER :: ch, p1ind, bra0,ket0, l, phase_bc
-
-  phase_bc = 1
-  IF ( bc_as == 2 ) phase_bc = -1
-  
-  ! l > i1
-  DO l = i1+1, below_ef
-     IF ( ch2 /= hp_channel_2b%ival2(l,p2) ) cycle
-     bra0 = hp_config_2b%ival2(l,p2)
-     ch = hh_channel_2b%ival2(i1,l)
-     ket0 = hh_config_2b%ival2(i1,l)
-     DO p1ind = 1, 2
-        IF ( p1 /= r2_preom_ind(2*(ch-1)+p1ind) ) cycle
-        r3_preom(ch3)%val1(iind)%cval(bra,ket) = r3_preom(ch3)%val1(iind)%cval(bra,ket) &
-             - phase2 * phase_bc * r2_preom(ch)%cval(p1ind,ket0) * v2b_hphh(ch2)%cval(bra0,ket2)
-     end DO
-  end DO
-  ! l < i1
-  DO l = 1, i1-1
-     IF ( ch2 /= hp_channel_2b%ival2(l,p2) ) cycle
-     bra0 = hp_config_2b%ival2(l,p2)
-     ch = hh_channel_2b%ival2(l,i1)
-     ket0 = hh_config_2b%ival2(l,i1)
-     DO p1ind = 1, 2
-        IF ( p1 /= r2_preom_ind(2*(ch-1)+p1ind) ) cycle
-        r3_preom(ch3)%val1(iind)%cval(bra,ket) = r3_preom(ch3)%val1(iind)%cval(bra,ket) &
-             + phase2 * phase_bc * r2_preom(ch)%cval(p1ind,ket0) * v2b_hphh(ch2)%cval(bra0,ket2)
-     end DO
-  end DO
-  
-end SUBROUTINE r3_diag3
-
-! <:|r|(i1)ket> <-- -<:|v|i1d>.<d|r|ket>
-SUBROUTINE r3_diag4(ch3,ch1, iind, ket, ch2,ket2,phase2, i1)
-  USE single_particle_orbits
   USE configurations
-  USE constants
-  USE operator_storage
-  
-  IMPLICIT NONE
-  INTEGER, INTENT(IN) :: ch3,ch1, iind, ket, ch2,ket2, i1, phase2
-  INTEGER :: ket0, d, dind
+  USE parallel
 
-  DO dind = 1, 2
-     d = r2_preom_ind(2*(ch2-1)+dind)
-     IF ( d == 0 ) cycle
-     IF ( ch1 /= hp_channel_2b%ival2(i1,d) ) cycle
-     ket0 = hp_config_2b%ival2(i1,d)
-     r3_preom(ch3)%val1(iind)%cval(:,ket) = r3_preom(ch3)%val1(iind)%cval(:,ket) &
-          - phase2 * r2_preom(ch2)%cval(dind,ket2) * v2b_pphp(ch1)%cval(:,ket0)
+  IMPLICIT NONE
+  INTEGER :: ch3,ch1,ch2, iind, bra,ket, b,c,i,j,k
+  COMPLEX(dpc) :: ei
+
+  IF ( iam == 0 ) WRITE(6,*) "...Computing R3 diagonal..."
+
+  DO ch3 = ch3_preom_min, ch3_preom_max
+     ch1 = ch1_preom3(ch3)
+     DO iind = 1, klimit_preom3(ch3)
+        i   = klist_preom3(ch3)%ival2(iind,1)
+        ch2 = klist_preom3(ch3)%ival2(iind,2)
+        ei  = hbar1b_I3(i,i)
+        !$omp parallel do default(shared) private(bra,ket,b,c,j,k)
+        DO ket = 1, rows_preom3(ch3)%r(iind)%n
+           j = lookup_2b_configs(1,ch2)%ival2(1,rows_preom3(ch3)%r(iind)%row(ket))
+           k = lookup_2b_configs(1,ch2)%ival2(2,rows_preom3(ch3)%r(iind)%row(ket))
+           DO bra = 1, number_2b(3,ch1)
+              b = lookup_2b_configs(3,ch1)%ival2(1,bra)
+              c = lookup_2b_configs(3,ch1)%ival2(2,bra)
+              r3_preom(ch3)%val1(iind)%cval(bra,ket) = r3_preom(ch3)%val1(iind)%cval(bra,ket) * &
+                   ( hbar1b_I2(b,b) + hbar1b_I2(c,c) - ei - hbar1b_I3(j,j) - hbar1b_I3(k,k) )
+           end DO
+        end DO
+        !$omp end parallel do
+     end DO
   end DO
-  
-end SUBROUTINE r3_diag4
+
+end SUBROUTINE preom_2p3h_diag

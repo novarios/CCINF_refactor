@@ -163,13 +163,15 @@ def eom_targets(n2max, tzs, nf2, tz0=1):
     return targets
 
 
-def degenerate_counts(groups, M):
+def degenerate_counts(groups, M, cut=None):
     """Ordered pairs of distinct orbitals (x, y) on the 3b grid with N3 = 2n_x + n_y:
-    the (c, ab) entries of number_3b_confs where c coincides with a or b."""
-    n, tz, _ = groups
+    the (c, ab) entries of number_3b_confs where c coincides with a or b (inside cut3b if cut)."""
+    n, tz, w = groups
     g, h = np.meshgrid(np.arange(len(n)), np.arange(len(n)), indexing='ij')
     g, h = g.ravel(), h.ravel()
     mult = np.where(g == h, 2, 4)
+    if cut is not None:
+        mult = np.where(2 * w[g] + w[h] <= cut + 3, mult, 0)
     N = 2 * n[g] + n[h] + 3 * M
     t = (2 * tz[g] + tz[h] + 3) // 2
     side3 = 6 * M + 1
@@ -180,19 +182,14 @@ def degenerate_counts(groups, M):
 def eom_sizes(P, H, pp, hh, M, Wmax, cum_pp, cum_hh, targets, eom3cut):
     """EOM2/EOM3 dimensions per target, as setup_pa/preom(3)_amplitudes allocate them.
 
-    The EOM3 amplitudes and Krylov vectors run over all pairs of each channel: eom3_cut
-    only selects which 3b channels exist (mappings.f90), so 'alloc' and 'vec' are uncut.
+    r3 stores every (lone index; pair) row inside eom3_cut and Pauli-allowed ('stored'), i.e. each
+    3p (3h) set three times; the Arnoldi vector holds the distinct sets ('dim' = stored/3).
     """
     side = 4 * M + 1
     pp = pp.reshape(side, side, side, 3)
     hh = hh.reshape(side, side, side, 3)
-    big = 10**6
-    ppp_cut = three_body_counts(cum_pp, P, eom3cut, M, Wmax)
-    hhh_cut = three_body_counts(cum_hh, H, eom3cut, M, Wmax)
-    ppp_all = three_body_counts(cum_pp, P, big, M, Wmax)
-    hhh_all = three_body_counts(cum_hh, H, big, M, Wmax)
-    ppp_tri = (ppp_all - degenerate_counts(P, M)) / 3
-    hhh_tri = (hhh_all - degenerate_counts(H, M)) / 3
+    ppp_st = three_body_counts(cum_pp, P, eom3cut, M, Wmax) - degenerate_counts(P, M, eom3cut)
+    hhh_st = three_body_counts(cum_hh, H, eom3cut, M, Wmax) - degenerate_counts(H, M, eom3cut)
 
     def two_body_at(grid, n3off, tzoff):
         """grid[N3 - n_t, (tz3 - tz_t)/2] laid out on the 3b grid (zero where out of range)."""
@@ -206,22 +203,6 @@ def eom_sizes(P, H, pp, hh, M, Wmax, cum_pp, cum_hh, targets, eom3cut):
             out[o[0]:o[0] + side, o[1]:o[1] + side, o[2]:o[2] + side, t3i] = grid[..., tz2 // 2 + 1]
         return out
 
-    def scanned(groups):
-        """setup_pa/preom3 only scan N3 in [n3min, n3max] (every component) and tz3 in
-        [t3min, t3max], taken from triples of three distinct orbitals in the set."""
-        nx = np.sort(np.repeat(groups[0][:, 0], 2))
-        tz = np.sort(np.repeat(groups[1], 2))
-        side3 = 6 * M + 1
-        mask = np.zeros((side3, side3, side3, 4), dtype=bool)
-        if len(nx) < 3:
-            return mask
-        lo, hi = nx[:3].sum() + 3 * M, nx[-3:].sum() + 3 * M
-        tlo, thi = (tz[:3].sum() + 3) // 2, (tz[-3:].sum() + 3) // 2
-        mask[lo:hi + 1, lo:hi + 1, lo:hi + 1, tlo:thi + 1] = True
-        return mask
-
-    in_pa, in_pr = scanned(P), scanned(H)
-
     def pairs_with(grid, nt, groups):
         """sum over orbitals x in groups of grid[nt + n_x, (1 + tz_x)/2] (neutron target)."""
         idx = groups[0] + nt + 2 * M
@@ -234,22 +215,17 @@ def eom_sizes(P, H, pp, hh, M, Wmax, cum_pp, cum_hh, targets, eom3cut):
         nt = np.array(nt)
         if add > 0:     # PA: 1p + 2p1h, then 3p2h
             n2b = 2 + pairs_with(pp, nt, H)
-            other = two_body_at(hh, nt, 1)
-            sel = (ppp_cut > 0) & (other > 0) & in_pa
-            alloc = float((ppp_all * other)[sel].sum())
-            vec = float((ppp_tri * other)[sel].sum())
-            prt = float((ppp_cut * other)[sel].sum())
+            stored = float((ppp_st * two_body_at(hh, nt, 1)).sum())
         else:           # PR: 1h + 2h1p, then 3h2p
             n2b = 2 + pairs_with(hh, nt, P)
-            other = two_body_at(pp, nt, 1)
-            sel = (hhh_cut > 0) & (other > 0) & in_pr
-            alloc = float((hhh_all * other)[sel].sum())
-            vec = float((hhh_tri * other)[sel].sum())
-            prt = float((hhh_cut * other)[sel].sum())
-        res[add] = dict(target=tuple(int(x) for x in nt), ndim2=int(n2b), printed3=int(prt),
-                        alloc3=int(alloc), vec3=int(round(vec)),
+            stored = float((hhh_st * two_body_at(pp, nt, 1)).sum())
+        dim3 = stored / 3
+        res[add] = dict(target=tuple(int(x) for x in nt), ndim2=int(n2b), dim3=int(round(dim3)),
+                        stored3=int(round(stored)),
                         eom2_gb=(EOM_ITERATIONS + 2) * n2b * 16 / 1e9,
-                        eom3_gb=((EOM_ITERATIONS + 2) * (n2b + vec) + alloc) * 16 / 1e9)
+                        # single-precision Krylov basis + double r3 + double work vectors
+                        eom3_gb=((EOM_ITERATIONS + 2) * (n2b + dim3) * 8 + stored * 16
+                                 + 3 * (n2b + dim3) * 16) / 1e9)
     return res
 
 
@@ -322,7 +298,7 @@ def main():
     ap.add_argument('--ranks', type=int, default=1, help='MPI ranks for the per-rank T3 column')
     ap.add_argument('--no-count', action='store_true', help='skip the T3/2b counting (fast)')
     ap.add_argument('--eom3cut', type=int, help='also size the add_n=100 EOM states with this eom3_cut '
-                    '(1000 = none); EOM3 is freed T3, so the run peak is max(T3, EOM3)')
+                    '(1000 = none); EOM3 runs after T3 is freed, so the run peak is max(T3, EOM3)')
     ap.add_argument('--cost', action='store_true', help='Riker estimate: GB/rank, minimum nodes, CCD and '
                     'CCDT-1 wall time at 16 ranks x 8 threads per node')
     ap.add_argument('--nodes', type=int, help='with --cost: use this node count instead of the minimum')
@@ -375,12 +351,12 @@ def main():
                           f"{c['gb_rank']:.1f} GB/rank ({c['rep_gb']:.1f} replicated), {c['node_frac']:.0%} of node"
                           f"{warn} | CCD {c['t_ccd'] / 60:.0f} min, CCDT-1 {c['t_ccdt1'] / 60:.0f} min")
             if 'eom' in r:
-                print(f"      {'add':>4} {'target n':>12} {'EOM2 dim':>10} {'EOM3 dim*':>14} {'EOM3 vec':>14} "
-                      f"{'EOM3 alloc':>14} {'EOM2 GB':>8} {'EOM3 GB':>9}")
+                print(f"      {'add':>4} {'target n':>12} {'EOM2 dim':>10} {'EOM3 dim':>14} {'EOM3 stored':>14} "
+                      f"{'EOM2 GB':>8} {'EOM3 GB':>9}")
                 for add in sorted(r['eom']):
                     e = r['eom'][add]
-                    print(f"      {add:4d} {str(e['target']):>12} {e['ndim2']:10d} {e['printed3']:14d} {e['vec3']:14d} "
-                          f"{e['alloc3']:14d} {e['eom2_gb']:8.3f} {e['eom3_gb']:9.2f}")
+                    print(f"      {add:4d} {str(e['target']):>12} {e['ndim2']:10d} {e['dim3']:14d} {e['stored3']:14d} "
+                          f"{e['eom2_gb']:8.3f} {e['eom3_gb']:9.2f}")
                 eom3 = max(e['eom3_gb'] for e in r['eom'].values())
                 print(f"      peak with EOM3: max(T3 {r['t3_gb']:.2f}, EOM3 {eom3:.2f}) = {max(r['t3_gb'], eom3):.2f} GB")
     print('\nkmax = 2pi*sqrt(n2)/L; E3 = (t3_cut+3)*hbar^2(2pi/L)^2/2m, the 3-particle excitation above the')
@@ -391,9 +367,8 @@ def main():
         print('+-8% (node count assumed not to matter); CCDT-1 extra +-20-30% (iteration counts vary). Other A')
         print('extrapolate through orbs^2*holes^1.31: check one point before trusting. tnf=2 V3 fill not timed.')
     if a.eom3cut is not None:
-        print('EOM: one state at a time; GB = 552 Krylov vectors (+ r3 for EOM3) in double complex, Hbar excluded.')
-        print('EOM3 dim* is the cut count the code prints; the code allocates "alloc" and iterates "vec",')
-        print('both over all pairs, because eom3_cut only picks which 3b channels exist (mappings.f90).')
+        print('EOM: one state at a time, Hbar excluded. EOM2 GB = 552 double Krylov vectors; EOM3 GB = 552 single')
+        print('Krylov vectors + r3 (stored, double). EOM3 dim/stored match the PA/PR-EOM3 lines the code prints.')
 
 
 if __name__ == '__main__':

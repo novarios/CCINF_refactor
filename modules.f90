@@ -31,8 +31,6 @@ MODULE parallel
   INTEGER, PUBLIC :: from, to, dest, src, ierror, iam, num_procs, master
   INTEGER, PUBLIC :: threads, size0
   INTEGER, allocatable :: subcomm_t3(:), group_t3(:,:)
-  INTEGER, allocatable :: subcomm_paeom3(:), group_paeom3(:,:)
-  INTEGER, allocatable :: subcomm_preom3(:), group_preom3(:,:)
   INTEGER, allocatable :: members(:), group(:), rank(:), requests(:), array_of_statuses(:,:)
   INTEGER :: status(MPI_STATUS_SIZE) 
   INTEGER :: mystatus(MPI_STATUS_SIZE)
@@ -260,6 +258,18 @@ MODULE operator_storage
      INTEGER :: n = 0
      INTEGER, ALLOCATABLE :: idx(:)
   END TYPE index_list
+
+  ! EOM3 rows of one (ch3, lone index) block: stored 2b pairs (cut, Pauli-allowed)
+  TYPE, PUBLIC :: eom3_rows
+     INTEGER :: n = 0
+     INTEGER, ALLOCATABLE :: row(:)   ! dense 2b config index of each stored row
+     INTEGER, ALLOCATABLE :: inv(:)   ! dense 2b config index -> row (0 = not stored)
+  END TYPE eom3_rows
+
+  TYPE, PUBLIC :: eom3_chan
+     TYPE(eom3_rows), ALLOCATABLE :: r(:)   ! per lone-index block
+     INTEGER, ALLOCATABLE :: inv(:)         ! orbital -> block (0 = none)
+  END TYPE eom3_chan
   
   REAL(dp), DIMENSION(:,:), ALLOCATABLE :: u_hf, tkin_mtx
   COMPLEX(dpc), DIMENSION(:,:), ALLOCATABLE :: fock_mtx
@@ -309,13 +319,17 @@ MODULE operator_storage
   TYPE (superblock_storage), ALLOCATABLE, PUBLIC :: r3_paeom(:)
   COMPLEX(dpc), ALLOCATABLE, PUBLIC :: hbar3b_paeom_I3(:)
 
-  INTEGER, ALLOCATABLE, PUBLIC :: ch1_paeom3(:,:)
-  INTEGER, ALLOCATABLE, PUBLIC :: ch2_paeom3(:)
+  ! PA-EOM3: r3_paeom(ch3)%val1(aind)%cval(row,ket), <a (bc)|r|(jk)>, whole ch3 channels per rank
+  INTEGER, ALLOCATABLE, PUBLIC :: ch2_paeom3(:)          ! hh channel of each ch3
+  INTEGER(i8), ALLOCATABLE, PUBLIC :: n3_paeom3(:,:)     ! (stored, unique) elements of each ch3
   INTEGER, ALLOCATABLE, PUBLIC :: climit_paeom3(:)
-  INTEGER, ALLOCATABLE, PUBLIC :: climits_paeom3(:,:)
-  TYPE (integer_storage), ALLOCATABLE, PUBLIC :: clist_paeom3(:)
-  TYPE (integer_storage), ALLOCATABLE, PUBLIC :: mapping_paeom3(:)
+  TYPE (integer_storage), ALLOCATABLE, PUBLIC :: clist_paeom3(:) ! (a, ch1) per aind
+  TYPE (eom3_chan), ALLOCATABLE, PUBLIC :: rows_paeom3(:)
   INTEGER :: ch3_paeom_min, ch3_paeom_max
+  ! partners q of the target particles d per 2b channel: e with (d,e) pp, j with (j,d) hp
+  TYPE (index_list), ALLOCATABLE, PUBLIC :: e_paeom3(:), j_paeom3(:)
+  ! <ab|v|de> for the targets d: v2b_pppp_paeom3(ch)%cval3(ab, e, d)
+  TYPE (block_storage), ALLOCATABLE, PUBLIC :: v2b_pppp_paeom3(:)
   
   INTEGER, ALLOCATABLE, PUBLIC :: mapping_paeom_pph(:,:,:), check_my_channel_paeom_pph(:)
   INTEGER, ALLOCATABLE, PUBLIC :: mapping_paeom_php_cross(:,:,:), check_my_channel_paeom_php_cross(:)
@@ -338,11 +352,12 @@ MODULE operator_storage
   TYPE (superblock_storage), ALLOCATABLE, PUBLIC :: r3_preom(:)
   COMPLEX(dpc), ALLOCATABLE, PUBLIC :: hbar3b_preom_I2(:)
 
-  INTEGER, ALLOCATABLE, PUBLIC :: ch1_preom3(:)
+  ! PR-EOM3: r3_preom(ch3)%val1(iind)%cval(bc,row), <(bc)|r|i (jk)>, whole ch3 channels per rank
+  INTEGER, ALLOCATABLE, PUBLIC :: ch1_preom3(:)          ! pp channel of each ch3
+  INTEGER(i8), ALLOCATABLE, PUBLIC :: n3_preom3(:,:)     ! (stored, unique) elements of each ch3
   INTEGER, ALLOCATABLE, PUBLIC :: klimit_preom3(:)
-  INTEGER, ALLOCATABLE, PUBLIC :: klimits_preom3(:,:)
-  TYPE (integer_storage), ALLOCATABLE, PUBLIC :: klist_preom3(:)
-  TYPE (integer_storage), ALLOCATABLE, PUBLIC :: mapping_preom3(:)
+  TYPE (integer_storage), ALLOCATABLE, PUBLIC :: klist_preom3(:) ! (i, ch2) per iind
+  TYPE (eom3_chan), ALLOCATABLE, PUBLIC :: rows_preom3(:)
   INTEGER :: ch3_preom_min, ch3_preom_max
   
   INTEGER, ALLOCATABLE, PUBLIC :: mapping_preom_phh(:,:,:), check_my_channel_preom_phh(:)

@@ -1008,28 +1008,27 @@ SUBROUTINE build_paeom_test
      r3_paeom_test = 0.d0
      
      DO ch3 = ch3_paeom_min, ch3_paeom_max
-        DO aind = climits_paeom3(ch3,1), climits_paeom3(ch3,2)
+        DO aind = 1, climit_paeom3(ch3)
            a         = clist_paeom3(ch3)%ival2(aind,1)
            ch1       = clist_paeom3(ch3)%ival2(aind,2)
-           bra_min   = mapping_paeom3(ch3)%ival2(aind,1)
-           bra_max   = mapping_paeom3(ch3)%ival2(aind,2)
            ch2       = ch2_paeom3(ch3)
            ket_confs = number_2b(1,ch2)
-           DO bra = bra_min, bra_max
+           DO bra_min = 1, rows_paeom3(ch3)%r(aind)%n
+              bra = rows_paeom3(ch3)%r(aind)%row(bra_min)
               b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
               c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
               DO ket = 1, ket_confs
                  j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
                  k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-                 r3_paeom_test(a,b,c,j,k) = r3_paeom(ch3)%val1(aind)%cval(bra,ket)
-                 r3_paeom_test(a,c,b,j,k) = -1.d0 * r3_paeom(ch3)%val1(aind)%cval(bra,ket)
-                 r3_paeom_test(a,b,c,k,j) = -1.d0 * r3_paeom(ch3)%val1(aind)%cval(bra,ket)
-                 r3_paeom_test(a,c,b,k,j) = r3_paeom(ch3)%val1(aind)%cval(bra,ket)
+                 r3_paeom_test(a,b,c,j,k) = r3_paeom(ch3)%val1(aind)%cval(bra_min,ket)
+                 r3_paeom_test(a,c,b,j,k) = -1.d0 * r3_paeom(ch3)%val1(aind)%cval(bra_min,ket)
+                 r3_paeom_test(a,b,c,k,j) = -1.d0 * r3_paeom(ch3)%val1(aind)%cval(bra_min,ket)
+                 r3_paeom_test(a,c,b,k,j) = r3_paeom(ch3)%val1(aind)%cval(bra_min,ket)
               end DO
            end DO
         end DO
      end DO
-     
+
   end IF
   
 end SUBROUTINE build_paeom_test
@@ -1235,6 +1234,7 @@ SUBROUTINE build_r2_paeom_eqn_test
 end SUBROUTINE build_r2_paeom_eqn_test
 
 ! <abc|r|jk> <-- + P(bc/a).<a|x|d>.<dbc|r|jk> - P(jk).<l|x|k>.<abc|r|jl> - P(bc/a|jk).<bc|v|kd>.<ad|r|j> - P(bc/a).<la|x|jk>.<bc|r|l>
+!                + P(ab/c).<ab|I1|e>.<ec|t|jk> - P(b/ac|jk).<lb|I2|j>.<ac|t|lk>,  <ab|I1|e> = <d|r|>.<ab|v|de>,  <lb|I2|j> = -<d|r|>.<lb|v|jd>
 SUBROUTINE build_r3_paeom_eqn_test
   USE single_particle_orbits
   USE constants
@@ -1246,9 +1246,31 @@ SUBROUTINE build_r3_paeom_eqn_test
   INTEGER :: ch3,ch1,ch2, ket_confs
   INTEGER :: bra_min,bra_max, bra,ket, aind
   INTEGER :: Nx1,Ny1,Nz1,Tz1
-  INTEGER :: a,b,c,j,k, d,l
+  INTEGER :: a,b,c,j,k, d,e,l
   COMPLEX(dpc) :: v2b, r2, r3
-  
+  COMPLEX(dpc), ALLOCATABLE :: i1_test(:,:,:), i2_test(:,:,:)
+
+  ! <ab|I1|e>, <lb|I2|j>
+  ALLOCATE( i1_test(below_ef+1:tot_orbs, below_ef+1:tot_orbs, below_ef+1:tot_orbs) )
+  ALLOCATE( i2_test(1:below_ef, below_ef+1:tot_orbs, 1:below_ef) )
+  i1_test = 0.d0
+  i2_test = 0.d0
+  DO d = below_ef+1, tot_orbs
+     IF ( r1_paeom_test(d) == 0.d0 ) cycle
+     DO a = below_ef+1, tot_orbs
+        DO b = below_ef+1, tot_orbs
+           DO e = below_ef+1, tot_orbs
+              i1_test(a,b,e) = i1_test(a,b,e) + r1_paeom_test(d) * v2b_test(a,b,d,e)
+           end DO
+        end DO
+        DO l = 1, below_ef
+           DO j = 1, below_ef
+              i2_test(l,a,j) = i2_test(l,a,j) - r1_paeom_test(d) * v2b_test(l,a,j,d)
+           end DO
+        end DO
+     end DO
+  end DO
+
   ! <abc|r|jk>
   DO a = below_ef+1, tot_orbs-2
      DO b = a+1, tot_orbs-1 ! a < b
@@ -1307,7 +1329,21 @@ SUBROUTINE build_r3_paeom_eqn_test
                     r2 = r2_paeom_test(b,a,l)
                     r3_paeom_test(a,b,c,j,k) = r3_paeom_test(a,b,c,j,k) + v2b*r2
                  end DO
-                 
+
+                 ! <abc|r|jk> <-- + P(ab/c).<ab|I1|e>.<ec|t|jk>
+                 DO e = below_ef+1, tot_orbs
+                    r3_paeom_test(a,b,c,j,k) = r3_paeom_test(a,b,c,j,k) + i1_test(a,b,e)*t2_ccm_test(e,c,j,k) &
+                         - i1_test(c,b,e)*t2_ccm_test(e,a,j,k) - i1_test(a,c,e)*t2_ccm_test(e,b,j,k)
+                 end DO
+
+                 ! <abc|r|jk> <-- - P(b/ac|jk).<lb|I2|j>.<ac|t|lk>
+                 DO l = 1, below_ef
+                    r3_paeom_test(a,b,c,j,k) = r3_paeom_test(a,b,c,j,k) &
+                         - i2_test(l,b,j)*t2_ccm_test(a,c,l,k) + i2_test(l,a,j)*t2_ccm_test(b,c,l,k) &
+                         + i2_test(l,c,j)*t2_ccm_test(a,b,l,k) + i2_test(l,b,k)*t2_ccm_test(a,c,l,j) &
+                         - i2_test(l,a,k)*t2_ccm_test(b,c,l,j) - i2_test(l,c,k)*t2_ccm_test(a,b,l,j)
+                 end DO
+
                  ! r3_paeom_test(a,b,c,j,k) = r3_paeom_test(a,b,c,j,k)
                  r3_paeom_test(b,c,a,j,k) = r3_paeom_test(a,b,c,j,k)
                  r3_paeom_test(c,a,b,j,k) = r3_paeom_test(a,b,c,j,k)
@@ -1332,22 +1368,20 @@ SUBROUTINE build_r3_paeom_eqn_test
 
      IF ( iam == 0 ) write(6,*) ' Testing PA-EOM right 3p2h...'
      DO ch3 = ch3_paeom_min, ch3_paeom_max
-        DO aind = climits_paeom3(ch3,1), climits_paeom3(ch3,2)
+        DO aind = 1, climit_paeom3(ch3)
            a         = clist_paeom3(ch3)%ival2(aind,1)
            ch1       = clist_paeom3(ch3)%ival2(aind,2)
-           bra_min   = mapping_paeom3(ch3)%ival2(aind,1)
-           bra_max   = mapping_paeom3(ch3)%ival2(aind,2)
            ch2       = ch2_paeom3(ch3)
            ket_confs = number_2b(1,ch2)
-           DO bra = bra_min, bra_max
+           DO bra_min = 1, rows_paeom3(ch3)%r(aind)%n
+              bra = rows_paeom3(ch3)%r(aind)%row(bra_min)
               b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
               c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-              ! IF ( a >= b ) cycle
               DO ket = 1, ket_confs
                  j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
                  k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-                 IF ( abs( r3_paeom(ch3)%val1(aind)%cval(bra,ket) - r3_paeom_test(a,b,c,j,k) ) > 1.e-5 ) then
-                    WRITE(6,*) "r3_eqn ", a, b, c, j, k, r3_paeom(ch3)%val1(aind)%cval(bra,ket), &
+                 IF ( abs( r3_paeom(ch3)%val1(aind)%cval(bra_min,ket) - r3_paeom_test(a,b,c,j,k) ) > 1.e-5 ) then
+                    WRITE(6,*) "r3_eqn ", a, b, c, j, k, r3_paeom(ch3)%val1(aind)%cval(bra_min,ket), &
                          r3_paeom_test(a,b,c,j,k)
                     stop
                  end IF
@@ -1676,23 +1710,22 @@ SUBROUTINE build_preom_test
      r3_preom_test = 0.d0
      
      DO ch3 = ch3_preom_min, ch3_preom_max
-        DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
+        DO iind = 1, klimit_preom3(ch3)
            i         = klist_preom3(ch3)%ival2(iind,1)
            ch2       = klist_preom3(ch3)%ival2(iind,2)
-           ket_min   = mapping_preom3(ch3)%ival2(iind,1)
-           ket_max   = mapping_preom3(ch3)%ival2(iind,2)
            ch1       = ch1_preom3(ch3)
            bra_confs = number_2b(3,ch1)
            DO bra = 1, bra_confs
               b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
               c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-              DO ket = ket_min, ket_max
+              DO ket_min = 1, rows_preom3(ch3)%r(iind)%n
+                 ket = rows_preom3(ch3)%r(iind)%row(ket_min)
                  j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
                  k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
-                 r3_preom_test(b,c,i,j,k) = r3_preom(ch3)%val1(iind)%cval(bra,ket)
-                 r3_preom_test(c,b,i,j,k) = -1.d0 * r3_preom(ch3)%val1(iind)%cval(bra,ket)
-                 r3_preom_test(b,c,i,k,j) = -1.d0 * r3_preom(ch3)%val1(iind)%cval(bra,ket)
-                 r3_preom_test(c,b,i,k,j) = r3_preom(ch3)%val1(iind)%cval(bra,ket)
+                 r3_preom_test(b,c,i,j,k) = r3_preom(ch3)%val1(iind)%cval(bra,ket_min)
+                 r3_preom_test(c,b,i,j,k) = -1.d0 * r3_preom(ch3)%val1(iind)%cval(bra,ket_min)
+                 r3_preom_test(b,c,i,k,j) = -1.d0 * r3_preom(ch3)%val1(iind)%cval(bra,ket_min)
+                 r3_preom_test(c,b,i,k,j) = r3_preom(ch3)%val1(iind)%cval(bra,ket_min)
               end DO
            end DO
         end DO
@@ -1903,6 +1936,7 @@ SUBROUTINE build_r2_preom_eqn_test
 end SUBROUTINE build_r2_preom_eqn_test
 
 ! <bc|r|ijk> <-- - P(i/jk).<l|x|i>.<bc|r|ljk> + P(bc).<c|x|d>.<bd|r|ijk> - P(i/jk|bc).<lc|v|jk>.<b|r|il> - P(i/jk).<bc|v|id>.<d|r|jk>
+!                + P(i/jk|bc).<b|I1|id>.<dc|t|jk> - P(ij/k).<m|I2|ij>.<bc|t|mk>,  <b|I1|id> = -<|r|l>.<lb|v|id>,  <m|I2|ij> = -<|r|l>.<lm|v|ij>
 SUBROUTINE build_r3_preom_eqn_test
   USE single_particle_orbits
   USE constants
@@ -1914,9 +1948,31 @@ SUBROUTINE build_r3_preom_eqn_test
   INTEGER :: ch3,ch1,ch2, bra_confs
   INTEGER :: ket_min,ket_max, bra,ket, iind
   INTEGER :: Nx2,Ny2,Nz2,Tz2
-  INTEGER :: i,j,k,b,c, l,d
+  INTEGER :: i,j,k,b,c, l,d,m
   COMPLEX(dpc) :: v2b, r2, r3
-  
+  COMPLEX(dpc), ALLOCATABLE :: i1_test(:,:,:), i2_test(:,:,:)
+
+  ! <b|I1|id>, <m|I2|ij>
+  ALLOCATE( i1_test(below_ef+1:tot_orbs, 1:below_ef, below_ef+1:tot_orbs) )
+  ALLOCATE( i2_test(1:below_ef, 1:below_ef, 1:below_ef) )
+  i1_test = 0.d0
+  i2_test = 0.d0
+  DO l = 1, below_ef
+     IF ( r1_preom_test(l) == 0.d0 ) cycle
+     DO i = 1, below_ef
+        DO b = below_ef+1, tot_orbs
+           DO d = below_ef+1, tot_orbs
+              i1_test(b,i,d) = i1_test(b,i,d) - r1_preom_test(l) * v2b_test(l,b,i,d)
+           end DO
+        end DO
+        DO m = 1, below_ef
+           DO j = 1, below_ef
+              i2_test(m,i,j) = i2_test(m,i,j) - r1_preom_test(l) * v2b_test(l,m,i,j)
+           end DO
+        end DO
+     end DO
+  end DO
+
   ! <bc|r|ijk>
   DO i = 1, below_ef-2
      DO j = i+1, below_ef-1 ! i < j
@@ -1975,7 +2031,22 @@ SUBROUTINE build_r3_preom_eqn_test
                     r2 = r2_preom_test(d,j,i)
                     r3_preom_test(b,c,i,j,k) = r3_preom_test(b,c,i,j,k) + v2b*r2
                  end DO
-                 
+
+                 ! <bc|r|ijk> <-- + P(i/jk|bc).<b|I1|id>.<dc|t|jk>
+                 DO d = below_ef+1, tot_orbs
+                    r3_preom_test(b,c,i,j,k) = r3_preom_test(b,c,i,j,k) &
+                         + i1_test(b,i,d)*t2_ccm_test(d,c,j,k) - i1_test(b,j,d)*t2_ccm_test(d,c,i,k) &
+                         - i1_test(b,k,d)*t2_ccm_test(d,c,j,i) - i1_test(c,i,d)*t2_ccm_test(d,b,j,k) &
+                         + i1_test(c,j,d)*t2_ccm_test(d,b,i,k) + i1_test(c,k,d)*t2_ccm_test(d,b,j,i)
+                 end DO
+
+                 ! <bc|r|ijk> <-- - P(ij/k).<m|I2|ij>.<bc|t|mk>
+                 DO m = 1, below_ef
+                    r3_preom_test(b,c,i,j,k) = r3_preom_test(b,c,i,j,k) &
+                         - i2_test(m,i,j)*t2_ccm_test(b,c,m,k) + i2_test(m,k,j)*t2_ccm_test(b,c,m,i) &
+                         + i2_test(m,i,k)*t2_ccm_test(b,c,m,j)
+                 end DO
+
                  ! r3_preom_test(b,c,i,j,k) = r3_preom_test(b,c,i,j,k)
                  r3_preom_test(b,c,j,k,i) = r3_preom_test(b,c,i,j,k)
                  r3_preom_test(b,c,k,i,j) = r3_preom_test(b,c,i,j,k)
@@ -2000,22 +2071,21 @@ SUBROUTINE build_r3_preom_eqn_test
 
      IF ( iam == 0 ) write(6,*) ' Testing PR-EOM right 2p3h...'
      DO ch3 = ch3_preom_min, ch3_preom_max
-        DO iind = klimits_preom3(ch3,1), klimits_preom3(ch3,2)
+        DO iind = 1, klimit_preom3(ch3)
            i         = klist_preom3(ch3)%ival2(iind,1)
            ch2       = klist_preom3(ch3)%ival2(iind,2)
-           ket_min   = mapping_preom3(ch3)%ival2(iind,1)
-           ket_max   = mapping_preom3(ch3)%ival2(iind,2)
            ch1       = ch1_preom3(ch3)
            bra_confs = number_2b(3,ch1)
            DO bra = 1, bra_confs
               b   = lookup_2b_configs(3,ch1)%ival2(1,bra)
               c   = lookup_2b_configs(3,ch1)%ival2(2,bra)
-              DO ket = ket_min, ket_max
+              DO ket_min = 1, rows_preom3(ch3)%r(iind)%n
+                 ket = rows_preom3(ch3)%r(iind)%row(ket_min)
                  j   = lookup_2b_configs(1,ch2)%ival2(1,ket)
                  k   = lookup_2b_configs(1,ch2)%ival2(2,ket)
                  IF ( i >= j ) cycle
-                 IF ( abs( r3_preom(ch3)%val1(iind)%cval(bra,ket) - r3_preom_test(b,c,i,j,k) ) > 1.e-5 ) then
-                    WRITE(6,*) "r3_eqn ", b, c, i, j, k, r3_preom(ch3)%val1(iind)%cval(bra,ket), r3_preom_test(b,c,i,j,k)
+                 IF ( abs( r3_preom(ch3)%val1(iind)%cval(bra,ket_min) - r3_preom_test(b,c,i,j,k) ) > 1.e-5 ) then
+                    WRITE(6,*) "r3_eqn ", b, c, i, j, k, r3_preom(ch3)%val1(iind)%cval(bra,ket_min), r3_preom_test(b,c,i,j,k)
                     stop
                  end IF
               end DO
